@@ -1,0 +1,15 @@
+.env
+.env.*
+!.env.example
+*.bak*
+*.key
+mycreds.txt
+service_account.json
+client_secret*.json
+client_secrets.json
+praxis-effort-*.json
+*.odt
+venv/
+frontend/
+node_modules/
+.git/
