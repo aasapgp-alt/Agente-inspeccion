@@ -84,6 +84,42 @@ export const apiService = {
     }
   },
 
+  // Anotaciones y comentarios de fotos. Lanzan error si el servidor falla, para
+  // que la interfaz pueda avisar y no dar por guardado lo que no se guardó.
+  getAnotaciones: async (equipoId, token) => {
+    const response = await fetch(`${API_BASE_URL}/anotaciones/${equipoId}`, {
+      headers: getAuthHeaders(token)
+    });
+    checkAuthStatus(response);
+    if (!response.ok) {
+      throw new Error(`Error al leer anotaciones (HTTP ${response.status})`);
+    }
+    const data = await response.json();
+    return {
+      anotaciones: data?.anotaciones || {},
+      comentarios: data?.comentarios || {}
+    };
+  },
+
+  guardarAnotaciones: async ({ equipoId, imageId, annotations, comentario }, token) => {
+    const response = await fetch(`${API_BASE_URL}/anotaciones`, {
+      method: 'POST',
+      headers: getAuthHeaders(token),
+      body: JSON.stringify({
+        equipo_id: Number(equipoId),
+        image_id: imageId,
+        annotations: Array.isArray(annotations) ? annotations : [],
+        comentario: typeof comentario === 'string' ? comentario : ''
+      })
+    });
+    checkAuthStatus(response);
+    if (!response.ok) {
+      const errorData = await response.json().catch(() => ({}));
+      throw new Error(errorData.detail || `Error al guardar anotaciones (HTTP ${response.status})`);
+    }
+    return response.json().catch(() => ({}));
+  },
+
   getEquipoFicha: async (id, token) => {
     try {
       const response = await fetch(`${API_BASE_URL}/equipos/${id}/ficha`, {

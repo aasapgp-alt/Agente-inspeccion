@@ -16,6 +16,13 @@ import VoiceDictationButton from './VoiceDictationButton';
 import EquipoCopilotDrawer from './EquipoCopilotDrawer';
 import { guardarInspeccionOffline } from '../utils/offlineStore';
 import {
+  leerPendientes,
+  marcarPendiente,
+  quitarPendiente,
+  leerCopiaLocal,
+  escribirCopiaLocal
+} from '../utils/anotacionesPendientes';
+import {
   Sparkles,
   Camera,
   RefreshCw,
@@ -94,6 +101,11 @@ export default function AnalisisRevisionPanel({
   const [commentsMap, setCommentsMap] = useState({});
   const [annotatingImage, setAnnotatingImage] = useState(null);
   const [previewImage, setPreviewImage] = useState(null);
+  // null = cargando, true = marcas/comentarios leídos del servidor, false = falló la lectura
+  const [anotacionesCargadas, setAnotacionesCargadas] = useState(null);
+  // Fotos con marcas o comentario que no llegaron al servidor
+  const [pendientesSync, setPendientesSync] = useState([]);
+  const [sincronizando, setSincronizando] = useState(false);
 
   // Contexto e IA Gemini
   const [indicacionesPrevias, setIndicacionesPrevias] = useState('');
@@ -159,12 +171,16 @@ export default function AnalisisRevisionPanel({
     setSavedInspeccionId(null);
     setReportStatus(null);
     setReportData(null);
+    setAnotacionesCargadas(null);
     setIndicacionesPrevias('');
     setLeccionAprendida('');
 
     Promise.all([
       apiService.getEquipoFicha(equipoId, activeToken),
-      authFetch(`${API_BASE_URL}/anotaciones/${equipoId}`).then((r) => (r.ok ? r.json() : null))
+      apiService.getAnotaciones(equipoId, activeToken).catch((err) => {
+        console.error('Error cargando anotaciones:', err);
+        return null;
+      })
     ])
       .then(([fichaData, anotData]) => {
         if (cancelled) return;
@@ -193,12 +209,33 @@ export default function AnalisisRevisionPanel({
           setSelectedImages([]);
         }
 
+        // Fotos con cambios locales sin sincronizar: su copia local manda
+        const pendientes = leerPendientes();
+        setPendientesSync(pendientes);
+        const conPendientes = (anotaciones, comentarios) => {
+          const anns = { ...anotaciones };
+          const coms = { ...comentarios };
+          pendientes.forEach((id) => {
+            const local = leerCopiaLocal(id);
+            if (local.annotations.length > 0) anns[id] = local.annotations;
+            if (local.comentario) coms[id] = local.comentario;
+          });
+          return [anns, coms];
+        };
+
         if (anotData) {
-          setAnnotationsMap(anotData.anotaciones || {});
-          setCommentsMap(normalizarComentarios(anotData.comentarios));
+          const [anns, coms] = conPendientes(anotData.anotaciones || {}, normalizarComentarios(anotData.comentarios));
+          setAnnotationsMap(anns);
+          setCommentsMap(coms);
+          setAnotacionesCargadas(true);
         } else {
-          setAnnotationsMap({});
-          setCommentsMap({});
+          // Sin lectura del servidor no se envían comentarios: el POST reemplaza
+          // las marcas de la foto y con el mapa vacío las borraría.
+          const [anns, coms] = conPendientes({}, {});
+          setAnnotationsMap(anns);
+          setCommentsMap(coms);
+          setAnotacionesCargadas(false);
+          toast.error('No se pudieron cargar las marcas y comentarios del servidor. Recargá antes de editar comentarios.');
         }
       })
       .finally(() => {
@@ -241,6 +278,20 @@ export default function AnalisisRevisionPanel({
     (evidencia?.fotos_campania || []).forEach((f) => m.set(f.id, f));
     return m;
   }, [evidencia]);
+
+  // Fotos que pertenecen a este equipo (para no sincronizar pendientes de otro)
+  const idsEquipo = useMemo(() => new Set([
+    ...fotosMap.keys(),
+    ...selectedImages,
+    ...Object.keys(annotationsMap),
+    ...Object.keys(commentsMap)
+  ]), [fotosMap, selectedImages, annotationsMap, commentsMap]);
+
+  const pendientesEquipo = useMemo(
+    () => pendientesSync.filter((id) => idsEquipo.has(id)),
+    [pendientesSync, idsEquipo]
+  );
+
 
   const toggleSelectImage = (id) => {
     setSelectedImages((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
@@ -306,25 +357,69 @@ export default function AnalisisRevisionPanel({
     }
   };
 
-  // Guardar comentario de una foto en backend
+  // Guardar comentario de una foto en backend. Si falla, queda como pendiente
+  // de sincronizar (con copia local) y se avisa; antes el error era silencioso.
   const handleCommentBlur = async (imgId) => {
+    if (anotacionesCargadas !== true) {
+      if (anotacionesCargadas === false) {
+        toast.warning('El comentario no se guardó: recargá para leer primero las marcas del servidor.');
+      }
+      return;
+    }
     const comentario = textoComentario(commentsMap[imgId]);
     const anns = annotationsMap[imgId] || [];
+    escribirCopiaLocal(imgId, anns, comentario);
     try {
-      await authFetch(`${API_BASE_URL}/anotaciones`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          equipo_id: Number(equipoId),
-          image_id: imgId,
-          annotations: anns,
-          comentario
-        })
-      });
-    } catch {
-      // silencioso; también se envía en analizar/guardar
+      await apiService.guardarAnotaciones({ equipoId, imageId: imgId, annotations: anns, comentario }, activeToken);
+      quitarPendiente(imgId);
+    } catch (err) {
+      console.error('Error guardando comentario de foto:', err);
+      marcarPendiente(imgId);
+      toast.warning('No se pudo guardar el comentario en el servidor. Quedó pendiente de sincronizar.');
+    }
+    setPendientesSync(leerPendientes());
+  };
+
+  // Reintentar subir las fotos pendientes de este equipo
+  const sincronizarPendientes = async ({ silencioso = false } = {}) => {
+    const ids = leerPendientes().filter((id) => idsEquipo.has(id));
+    if (ids.length === 0 || sincronizando) return;
+    setSincronizando(true);
+    let fallidas = 0;
+    for (const id of ids) {
+      const local = leerCopiaLocal(id);
+      try {
+        await apiService.guardarAnotaciones(
+          { equipoId, imageId: id, annotations: local.annotations, comentario: local.comentario },
+          activeToken
+        );
+        quitarPendiente(id);
+        setAnnotationsMap((prev) => ({ ...prev, [id]: local.annotations }));
+        setCommentsMap((prev) => ({ ...prev, [id]: local.comentario }));
+      } catch (err) {
+        console.error('Error sincronizando foto pendiente:', id, err);
+        fallidas += 1;
+      }
+    }
+    setPendientesSync(leerPendientes());
+    setSincronizando(false);
+    if (fallidas > 0) {
+      if (!silencioso) toast.error(`No se pudieron sincronizar ${fallidas} foto(s). Probá de nuevo con conexión.`);
+    } else {
+      toast.success('Marcas y comentarios sincronizados con el servidor.');
     }
   };
+
+  // Al volver la conexión, reintentar solo lo pendiente
+  const sincronizarRef = useRef(null);
+  useEffect(() => {
+    sincronizarRef.current = sincronizarPendientes;
+  });
+  useEffect(() => {
+    const alVolverConexion = () => sincronizarRef.current?.({ silencioso: true });
+    window.addEventListener('online', alVolverConexion);
+    return () => window.removeEventListener('online', alVolverConexion);
+  }, []);
 
   // Ejecutar análisis con Gemini API
   const handleAnalyzeWithGemini = async () => {
@@ -651,6 +746,27 @@ export default function AnalisisRevisionPanel({
             </div>
           )}
 
+          {/* Aviso de cambios sin sincronizar */}
+          {pendientesEquipo.length > 0 && (
+            <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl border border-rose-500/40 bg-rose-500/10 text-rose-300 text-xs">
+              <span className="inline-flex items-center gap-1.5 font-bold">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                {pendientesEquipo.length === 1
+                  ? '1 foto con marcas o comentario sin sincronizar'
+                  : `${pendientesEquipo.length} fotos con marcas o comentarios sin sincronizar`}
+              </span>
+              <button
+                type="button"
+                onClick={() => sincronizarPendientes()}
+                disabled={sincronizando}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-bold shrink-0 disabled:opacity-60"
+              >
+                <RefreshCw className={`w-3 h-3 ${sincronizando ? 'animate-spin' : ''}`} />
+                {sincronizando ? 'Sincronizando...' : 'Reintentar'}
+              </button>
+            </div>
+          )}
+
           {/* Grilla de fotos seleccionables */}
           {loading ? (
             <div className="py-8 text-center text-xs text-slate-400">Cargando evidencia...</div>
@@ -664,6 +780,7 @@ export default function AnalisisRevisionPanel({
                 const isSel = selectedImages.includes(img.id);
                 const hasAnns = (annotationsMap[img.id]?.length || 0) > 0;
                 const hasComment = !!textoComentario(commentsMap[img.id]).trim();
+                const sinSync = pendientesEquipo.includes(img.id);
                 const fallbackUrl = `${API_BASE_URL}/drive/imagen/${img.id}?token=${encodeURIComponent(activeToken || '')}`;
                 const thumbUrl = img.thumbnail || fallbackUrl;
 
@@ -693,7 +810,14 @@ export default function AnalisisRevisionPanel({
                     >
                       {isSel && <Check className="w-3 h-3" />}
                     </div>
-                    {(hasAnns || hasComment) && (
+                    {sinSync ? (
+                      <div
+                        className="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded bg-rose-600 text-white text-[9px] font-black"
+                        title="Cambios sin sincronizar con el servidor"
+                      >
+                        Sin sync
+                      </div>
+                    ) : (hasAnns || hasComment) && (
                       <div className="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded bg-amber-500 text-black text-[9px] font-black">
                         {hasAnns ? 'Anot.' : 'Com.'}
                       </div>
@@ -1014,7 +1138,10 @@ export default function AnalisisRevisionPanel({
           image={annotatingImage}
           token={activeToken}
           equipoId={equipoId}
-          onClose={() => setAnnotatingImage(null)}
+          onClose={() => {
+            setAnnotatingImage(null);
+            setPendientesSync(leerPendientes());
+          }}
           onSave={(savedAnns, savedComment) => {
             setAnnotationsMap((prev) => ({ ...prev, [annotatingImage.id]: Array.isArray(savedAnns) ? savedAnns : [] }));
             if (typeof savedComment === 'string') {
