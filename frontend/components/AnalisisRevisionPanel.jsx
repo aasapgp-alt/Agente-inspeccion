@@ -47,6 +47,16 @@ const renderVal = (val) => {
   return String(val);
 };
 
+// Un comentario de foto siempre debe ser texto: datos viejos o corruptos (arrays, objetos) se ignoran
+const textoComentario = (val) => (typeof val === 'string' ? val : '');
+
+const normalizarComentarios = (comentarios) => {
+  if (!comentarios || typeof comentarios !== 'object') return {};
+  return Object.fromEntries(
+    Object.entries(comentarios).filter(([, val]) => typeof val === 'string')
+  );
+};
+
 export default function AnalisisRevisionPanel({
   equipoId,
   isLight,
@@ -185,7 +195,7 @@ export default function AnalisisRevisionPanel({
 
         if (anotData) {
           setAnnotationsMap(anotData.anotaciones || {});
-          setCommentsMap(anotData.comentarios || {});
+          setCommentsMap(normalizarComentarios(anotData.comentarios));
         } else {
           setAnnotationsMap({});
           setCommentsMap({});
@@ -298,7 +308,7 @@ export default function AnalisisRevisionPanel({
 
   // Guardar comentario de una foto en backend
   const handleCommentBlur = async (imgId) => {
-    const comentario = commentsMap[imgId] || '';
+    const comentario = textoComentario(commentsMap[imgId]);
     const anns = annotationsMap[imgId] || [];
     try {
       await authFetch(`${API_BASE_URL}/anotaciones`, {
@@ -328,7 +338,7 @@ export default function AnalisisRevisionPanel({
       // Construir contexto unificado con indicaciones + comentarios por imagen
       const comentariosTexto = selectedImages
         .map((id, idx) => {
-          const c = (commentsMap[id] || '').trim();
+          const c = textoComentario(commentsMap[id]).trim();
           const imgName = fotosMap.get(id)?.name || `Foto ${idx + 1}`;
           return c ? `- ${imgName}: ${c}` : null;
         })
@@ -653,7 +663,7 @@ export default function AnalisisRevisionPanel({
               {fotosCampania.map((img) => {
                 const isSel = selectedImages.includes(img.id);
                 const hasAnns = (annotationsMap[img.id]?.length || 0) > 0;
-                const hasComment = !!(commentsMap[img.id] || '').trim();
+                const hasComment = !!textoComentario(commentsMap[img.id]).trim();
                 const fallbackUrl = `${API_BASE_URL}/drive/imagen/${img.id}?token=${encodeURIComponent(activeToken || '')}`;
                 const thumbUrl = img.thumbnail || fallbackUrl;
 
@@ -749,7 +759,7 @@ export default function AnalisisRevisionPanel({
                           <MessageSquare className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                           <input
                             type="text"
-                            value={commentsMap[imgId] || ''}
+                            value={textoComentario(commentsMap[imgId])}
                             onChange={(e) => setCommentsMap((prev) => ({ ...prev, [imgId]: e.target.value }))}
                             onBlur={() => handleCommentBlur(imgId)}
                             placeholder="Comentario sobre esta foto para Gemini..."
@@ -759,7 +769,7 @@ export default function AnalisisRevisionPanel({
                             onTranscript={(txt) =>
                               setCommentsMap((prev) => ({
                                 ...prev,
-                                [imgId]: prev[imgId] ? `${prev[imgId]} ${txt}` : txt
+                                [imgId]: textoComentario(prev[imgId]) ? `${textoComentario(prev[imgId])} ${txt}` : txt
                               }))
                             }
                           />
@@ -1006,8 +1016,8 @@ export default function AnalisisRevisionPanel({
           equipoId={equipoId}
           onClose={() => setAnnotatingImage(null)}
           onSave={(savedAnns, savedComment) => {
-            setAnnotationsMap((prev) => ({ ...prev, [annotatingImage.id]: savedAnns || [] }));
-            if (savedComment !== undefined) {
+            setAnnotationsMap((prev) => ({ ...prev, [annotatingImage.id]: Array.isArray(savedAnns) ? savedAnns : [] }));
+            if (typeof savedComment === 'string') {
               setCommentsMap((prev) => ({ ...prev, [annotatingImage.id]: savedComment }));
             }
             setAnnotatingImage(null);

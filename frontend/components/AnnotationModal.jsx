@@ -110,9 +110,9 @@ export default function AnnotationModal({ image, token, equipoId, onClose, onSav
       console.error("Error al guardar anotaciones en el backend:", err);
     }
 
-    // 3. Callback y cierre
+    // 3. Callback y cierre: firma (anotaciones, comentario), igual que ImageAnnotator
     if (onSave) {
-      onSave(image.id, updatedAnnotations);
+      onSave(updatedAnnotations, updatedComment || '');
     }
     onClose();
   };
