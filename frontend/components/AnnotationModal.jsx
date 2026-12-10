@@ -1,12 +1,21 @@
 import React, { useState, useEffect } from 'react';
 import ImageAnnotator from './ImageAnnotator';
-import { API_BASE_URL } from '../services/api';
+import { API_BASE_URL, apiService } from '../services/api';
+import {
+  estaPendiente,
+  marcarPendiente,
+  quitarPendiente,
+  leerCopiaLocal,
+  escribirCopiaLocal
+} from '../utils/anotacionesPendientes';
+import { useToast } from './ToastProvider';
 
 export default function AnnotationModal({ image, token, equipoId, onClose, onSave }) {
   const [annotations, setAnnotations] = useState([]);
   const [comment, setComment] = useState("");
   const [loading, setLoading] = useState(true);
   const [isMaximized, setIsMaximized] = useState(false);
+  const toast = useToast();
 
   // Atajo de teclado para cerrar con Escape
   useEffect(() => {
@@ -19,95 +28,70 @@ export default function AnnotationModal({ image, token, equipoId, onClose, onSav
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [onClose]);
 
-  // Cargar anotaciones y comentarios desde localStorage y el backend
+  // Cargar marcas y comentario. El servidor manda, salvo que la foto tenga
+  // cambios locales sin sincronizar (entonces se respeta la copia del dispositivo).
+  // Antes la copia local ganaba siempre y se veían marcas viejas o de otro equipo.
   useEffect(() => {
+    let cancelado = false;
     const loadAnnotations = async () => {
       if (!image || !image.id) return;
       setLoading(true);
-      
-      // 1. Cargar desde localStorage
-      let loadedAnnotations = [];
-      const saved = localStorage.getItem(`annotations_${image.id}`);
-      if (saved) {
+
+      const local = leerCopiaLocal(image.id);
+      let loadedAnnotations = local.annotations;
+      let loadedComment = local.comentario;
+
+      if (estaPendiente(image.id)) {
+        toast.warning('Esta foto tiene cambios sin sincronizar: se muestran los guardados en este dispositivo.');
+      } else {
         try {
-          loadedAnnotations = JSON.parse(saved);
-        } catch (e) {
-          console.error("Error al cargar anotaciones de localStorage:", e);
-        }
-      }
-      let loadedComment = localStorage.getItem(`comment_${image.id}`) || "";
-
-      // 2. Cargar desde el backend
-      try {
-        const res = await fetch(`${API_BASE_URL}/anotaciones/${equipoId}`, {
-          headers: {
-            'Authorization': `Bearer ${token}`
-          }
-        });
-        if (res.ok) {
-          const data = await res.json();
+          const data = await apiService.getAnotaciones(equipoId, token);
           const backendAnns = data.anotaciones?.[image.id];
-          const backendComment = data.comentarios?.[image.id] || "";
-          
-          if (backendAnns && backendAnns.length > 0) {
-            // Sincronizar backend con local: si en local no hay nada, usamos backend
-            if (loadedAnnotations.length === 0) {
-              loadedAnnotations = backendAnns;
-              localStorage.setItem(`annotations_${image.id}`, JSON.stringify(backendAnns));
-            }
-          }
-          if (backendComment) {
-            if (!loadedComment) {
-              loadedComment = backendComment;
-              localStorage.setItem(`comment_${image.id}`, backendComment);
-            }
-          }
+          const backendComment = data.comentarios?.[image.id];
+          loadedAnnotations = Array.isArray(backendAnns) ? backendAnns : [];
+          loadedComment = typeof backendComment === 'string' ? backendComment : '';
+          escribirCopiaLocal(image.id, loadedAnnotations, loadedComment);
+        } catch (err) {
+          console.error("Error al cargar anotaciones del backend:", err);
+          toast.warning('No se pudo leer el servidor: se muestran las marcas guardadas en este dispositivo.');
         }
-      } catch (err) {
-        console.error("Error al cargar anotaciones del backend:", err);
       }
 
+      if (cancelado) return;
       setAnnotations(loadedAnnotations);
       setComment(loadedComment);
       setLoading(false);
     };
 
     loadAnnotations();
+    return () => {
+      cancelado = true;
+    };
+    // toast es estable a efectos prácticos; no debe recargar las marcas
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [image, equipoId, token]);
 
   const handleSave = async (updatedAnnotations, updatedComment) => {
     if (!image || !image.id) return;
 
-    // 1. Guardar en localStorage
-    if (updatedAnnotations.length > 0) {
-      localStorage.setItem(`annotations_${image.id}`, JSON.stringify(updatedAnnotations));
-    } else {
-      localStorage.removeItem(`annotations_${image.id}`);
-    }
+    // 1. Copia local de trabajo (sobrevive a un corte de conexión)
+    escribirCopiaLocal(image.id, updatedAnnotations, updatedComment);
 
-    if (updatedComment) {
-      localStorage.setItem(`comment_${image.id}`, updatedComment);
-    } else {
-      localStorage.removeItem(`comment_${image.id}`);
-    }
-
-    // 2. Guardar en backend
+    // 2. Guardar en backend. Si falla, la foto queda marcada como pendiente de
+    // sincronizar y el modal sigue abierto para reintentar.
     try {
-      await fetch(`${API_BASE_URL}/anotaciones`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
-        },
-        body: JSON.stringify({
-          equipo_id: equipoId,
-          image_id: image.id,
-          annotations: updatedAnnotations,
-          comentario: updatedComment
-        })
-      });
+      await apiService.guardarAnotaciones({
+        equipoId,
+        imageId: image.id,
+        annotations: updatedAnnotations,
+        comentario: updatedComment
+      }, token);
+      quitarPendiente(image.id);
     } catch (err) {
       console.error("Error al guardar anotaciones en el backend:", err);
+      marcarPendiente(image.id);
+      toast.error('No se pudieron guardar las marcas en el servidor. Quedaron en este dispositivo como pendientes; reintentá "Guardar Marcas".');
+      return;
     }
 
     // 3. Callback y cierre: firma (anotaciones, comentario), igual que ImageAnnotator

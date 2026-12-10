@@ -14,6 +14,8 @@ export default function AnnotationWrapper(props) {
     renderHighlight,
     renderEditor,
     zoom = 1,
+    color,
+    lineWidth,
     style
   } = props;
 
@@ -25,6 +27,9 @@ export default function AnnotationWrapper(props) {
   const [editorPosition, setEditorPosition] = useState({ x: 0, y: 0, screenX: 0, screenY: 0 });
   const editorRef = useRef(null);
   const [editorCoords, setEditorCoords] = useState(null);
+  // Tamaño lógico del canvas: al cambiar (carga de la imagen, maximizar, resize)
+  // hay que volver a dibujar las marcas guardadas, que están en porcentajes.
+  const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 });
 
   const isDrawingRef = useRef(false);
   const startPointRef = useRef({ x: 0, y: 0 });
@@ -33,8 +38,9 @@ export default function AnnotationWrapper(props) {
   const naturalSizeRef = useRef({ width: 0, height: 0 });
 
   const typeRef = useRef(type);
-  const colorRef = useRef(value?.geometry?.color || '#ef4444');
-  const lineWidthRef = useRef(value?.geometry?.lineWidth || 2);
+  // El color y grosor elegidos llegan por props; `value` queda como respaldo.
+  const colorRef = useRef(color || value?.geometry?.color || '#ef4444');
+  const lineWidthRef = useRef(lineWidth || value?.geometry?.lineWidth || 2);
   const zoomRef = useRef(zoom);
 
   // Sync refs to avoid re-binding events on value/type/zoom changes
@@ -43,9 +49,9 @@ export default function AnnotationWrapper(props) {
   }, [type]);
 
   useEffect(() => {
-    colorRef.current = value?.geometry?.color || '#ef4444';
-    lineWidthRef.current = value?.geometry?.lineWidth || 2;
-  }, [value]);
+    colorRef.current = color || value?.geometry?.color || '#ef4444';
+    lineWidthRef.current = lineWidth || value?.geometry?.lineWidth || 2;
+  }, [color, lineWidth, value]);
 
   useEffect(() => {
     zoomRef.current = zoom;
@@ -91,55 +97,45 @@ export default function AnnotationWrapper(props) {
     return { x: 0, y: 0 };
   };
 
+  // Flecha construida en coordenadas absolutas del canvas: la punta termina
+  // exactamente en (x2, y2) y su tamaño depende del grosor del trazo. Se usa
+  // igual para el preview mientras se dibuja y para las marcas guardadas, así
+  // la flecha no cambia de forma ni de lugar al confirmarla.
   const createArrow = (x1, y1, x2, y2, color, width) => {
     const dx = x2 - x1;
     const dy = y2 - y1;
     const length = Math.sqrt(dx * dx + dy * dy);
     if (length < 1) return null;
-    const angle = Math.atan2(dy, dx);
-    const headSize = Math.max(8, Math.min(18, length * 0.18));
+    const ux = dx / length;
+    const uy = dy / length;
+    const largoPunta = Math.min(Math.max(10, width * 4 + 6), length * 0.6);
+    const anchoPunta = largoPunta * 0.7;
 
-    // Build line from origin to (length - headSize, 0) in local space
-    const line = new fabric.Line([0, 0, length - headSize, 0], {
+    const baseX = x2 - ux * largoPunta;
+    const baseY = y2 - uy * largoPunta;
+    // La línea entra 1px en la punta para que no quede un hueco entre ambas.
+    const line = new fabric.Line([x1, y1, baseX + ux, baseY + uy], {
       stroke: color,
       strokeWidth: width,
-      strokeUniform: true,
       selectable: false,
-      evented: false,
-      originX: 'left',
-      originY: 'center'
+      evented: false
     });
-
-    // La punta va en el extremo. fabric.Triangle apunta hacia arriba por defecto:
-    // se rota 90° para que apunte a lo largo de la línea (+x local); sin esto la
-    // punta queda perpendicular y se ve "doblada".
-    const triangle = new fabric.Triangle({
-      width: headSize,
-      height: headSize,
+    const punta = new fabric.Polygon([
+      { x: x2, y: y2 },
+      { x: baseX - uy * anchoPunta / 2, y: baseY + ux * anchoPunta / 2 },
+      { x: baseX + uy * anchoPunta / 2, y: baseY - ux * anchoPunta / 2 }
+    ], {
       fill: color,
-      left: length - headSize / 2,
-      top: 0,
-      angle: 90,
-      originX: 'center',
-      originY: 'center',
+      stroke: color,
+      strokeWidth: 1,
+      strokeLineJoin: 'round',
       selectable: false,
       evented: false
     });
-
-    // Create group — Fabric will auto-center children in local space.
-    // We must compensate: the group's visual center is at (length/2, 0) in local coords,
-    // so position the group so that its left edge aligns with x1/y1.
-    const group = new fabric.Group([line, triangle], {
-      originX: 'center',
-      originY: 'center',
-      left: x1 + (dx / 2),   // center of the arrow in world space
-      top: y1 + (dy / 2),
-      angle: angle * 180 / Math.PI,
+    return new fabric.Group([line, punta], {
       selectable: false,
       evented: false
     });
-
-    return group;
   };
 
   const handleImageLoad = () => {
@@ -150,6 +146,7 @@ export default function AnnotationWrapper(props) {
       canvas.setDimensions({ width, height });
       canvas.calcOffset();
       canvas.renderAll();
+      setCanvasSize((prev) => (prev.width === width && prev.height === height ? prev : { width, height }));
     }
     // Store natural dimensions as coordinate reference
     naturalSizeRef.current = {
@@ -214,6 +211,9 @@ export default function AnnotationWrapper(props) {
     canvas.clear();
     canvas.backgroundColor = 'transparent';
 
+    // Sin el tamaño real de la imagen las marcas se dibujarían sobre el canvas
+    // por defecto (300x150) y quedarían corridas/achicadas hasta el próximo cambio.
+    if (!canvasSize.width || !canvasSize.height) return;
     const w = canvas.getWidth();
     const h = canvas.getHeight();
     if (!w || !h) return;
@@ -341,8 +341,12 @@ export default function AnnotationWrapper(props) {
       }
     });
 
+    // Si se estaba dibujando una marca (o esperando su nota), conservar el preview
+    const enCurso = activeObjRef.current;
+    if (enCurso) canvas.add(enCurso);
+
     canvas.renderAll();
-  }, [annotations, canvas]);
+  }, [annotations, canvas, canvasSize]);
 
   // Set up Drawing event listeners
   useEffect(() => {
@@ -395,27 +399,8 @@ export default function AnnotationWrapper(props) {
         });
         canvas.add(activeObjRef.current);
       } else if (currentTool === 'ARROW') {
-        const line = new fabric.Line([pointer.x, pointer.y, pointer.x, pointer.y], {
-          stroke: currentColor,
-          strokeWidth: strokeWidth,
-          selectable: false,
-          evented: false
-        });
-        const head = new fabric.Triangle({
-          width: 0,
-          height: 0,
-          fill: currentColor,
-          left: pointer.x,
-          top: pointer.y,
-          originX: 'center',
-          originY: 'center',
-          selectable: false,
-          evented: false,
-          angle: 90
-        });
-        activeObjRef.current = { line, head };
-        canvas.add(line);
-        canvas.add(head);
+        // La flecha se crea en el primer movimiento (con largo cero no hay dirección)
+        activeObjRef.current = null;
       } else if (currentTool === 'TEXT') {
         activeObjRef.current = new fabric.Rect({
           left: pointer.x,
@@ -447,11 +432,12 @@ export default function AnnotationWrapper(props) {
     };
 
     const handleMouseMove = (o) => {
-      if (!isDrawingRef.current || !activeObjRef.current) return;
+      if (!isDrawingRef.current) return;
+      const currentTool = typeRef.current;
+      if (!activeObjRef.current && currentTool !== 'ARROW') return;
 
       const pointer = getPointer(o.e);
       const start = startPointRef.current;
-      const currentTool = typeRef.current;
 
       if (currentTool === 'RECTANGLE' || currentTool === 'TEXT') {
         const left = Math.min(start.x, pointer.x);
@@ -479,35 +465,13 @@ export default function AnnotationWrapper(props) {
         });
         canvas.add(activeObjRef.current);
       } else if (currentTool === 'ARROW') {
-        const head = activeObjRef.current.head;
-        const x2 = pointer.x;
-        const y2 = pointer.y;
-        // Recrear la línea (mismo motivo que LINE). La punta usa left/top
-        // absolutos, así que no sufre el desfase: solo se reposiciona.
-        canvas.remove(activeObjRef.current.line);
-        canvas.remove(head);
-        const newLine = new fabric.Line([start.x, start.y, x2, y2], {
-          stroke: colorRef.current,
-          strokeWidth: lineWidthRef.current,
-          selectable: false,
-          evented: false
-        });
-        canvas.add(newLine);
-
-        const dx = x2 - start.x;
-        const dy = y2 - start.y;
-        const angle = (Math.atan2(dy, dx) * 180) / Math.PI;
-        // Adjust head size based on stroke width to match SVG marker
-        const markerSize = (lineWidthRef.current / (canvas.getZoom() || 1)) * 6;
-        head.set({
-          left: x2,
-          top: y2,
-          angle: angle + 90,
-          width: markerSize,
-          height: markerSize
-        });
-        canvas.add(head); // re-agregar para que la punta quede al frente
-        activeObjRef.current = { line: newLine, head };
+        // Misma flecha que la guardada, recreada en cada movimiento
+        if (activeObjRef.current) canvas.remove(activeObjRef.current);
+        activeObjRef.current = createArrow(
+          start.x, start.y, pointer.x, pointer.y,
+          colorRef.current, lineWidthRef.current
+        );
+        if (activeObjRef.current) canvas.add(activeObjRef.current);
       } else if (currentTool === 'FREEHAND') {
         const pt = { x: pointer.x, y: pointer.y };
         pointsRef.current.push(pt);
@@ -631,10 +595,8 @@ export default function AnnotationWrapper(props) {
         }
       }
 
-      // ARROW: the { line, head:null } preview stays on canvas while popup is open.
-      // Do NOT create a fabric.Group here — group recentering causes a visual shift.
-      // The preview line already has correct coordinates from mouse:move.
-      // handleEditorSubmit will remove it via activeObjRef.current.line.
+      // El preview (incluida la flecha) queda en el canvas mientras el editor
+      // de la nota está abierto; handleEditorSubmit lo quita al confirmar.
 
       // Position note editor popup using robust viewport coords (avoids CSS scale mismatch)
       let clientX = o.e.clientX;
@@ -672,12 +634,7 @@ export default function AnnotationWrapper(props) {
 
     const clearActiveDrawing = () => {
       if (!activeObjRef.current) return;
-      if (activeObjRef.current.line) {
-        canvas.remove(activeObjRef.current.line);
-        if (activeObjRef.current.head) canvas.remove(activeObjRef.current.head);
-      } else {
-        canvas.remove(activeObjRef.current);
-      }
+      canvas.remove(activeObjRef.current);
       activeObjRef.current = null;
       canvas.renderAll();
     };
@@ -697,12 +654,7 @@ export default function AnnotationWrapper(props) {
   useEffect(() => {
     if (showEditor && canvas) {
       if (activeObjRef.current) {
-        if (activeObjRef.current.line) {
-          canvas.remove(activeObjRef.current.line);
-          if (activeObjRef.current.head) canvas.remove(activeObjRef.current.head);
-        } else {
-          canvas.remove(activeObjRef.current);
-        }
+        canvas.remove(activeObjRef.current);
         activeObjRef.current = null;
         canvas.renderAll();
       }
@@ -739,6 +691,17 @@ export default function AnnotationWrapper(props) {
     return () => window.removeEventListener('resize', ubicarEditor);
   }, [showEditor, editorPosition.screenX, editorPosition.screenY]);
 
+  // El editor se monta oculto (visibility: hidden) hasta medirlo, y en ese
+  // estado el autoFocus del input no funciona: se enfoca a mano al mostrarlo,
+  // para poder escribir la nota y confirmar con Enter sin hacer clic.
+  useEffect(() => {
+    if (!showEditor || !editorCoords) return;
+    const el = editorRef.current;
+    if (!el || el.contains(document.activeElement)) return;
+    const campo = el.querySelector('input, textarea');
+    if (campo) campo.focus();
+  }, [showEditor, editorCoords]);
+
   const handleEditorChange = (updatedAnn) => {
     setActiveAnnotation(updatedAnn);
   };
@@ -749,12 +712,7 @@ export default function AnnotationWrapper(props) {
     }
     // Clean up drawing from canvas
     if (canvas && activeObjRef.current) {
-      if (activeObjRef.current.line) {
-        canvas.remove(activeObjRef.current.line);
-        if (activeObjRef.current.head) canvas.remove(activeObjRef.current.head);
-      } else {
-        canvas.remove(activeObjRef.current);
-      }
+      canvas.remove(activeObjRef.current);
       activeObjRef.current = null;
       canvas.renderAll();
     }

@@ -152,6 +152,13 @@
   justify-content: space-between;
 }
 
+/* El estilo global de button agrega padding 10px 20px y los 5 grosores no
+   entraban en la barra (5px y 8px quedaban fuera de la vista). */
+.thicknessRow .thicknessButton {
+  padding: 0.3rem 0 !important;
+  min-width: 0;
+}
+
 .thicknessButton {
   background: rgba(255, 255, 255, 0.03);
   border: 1px solid rgba(255, 255, 255, 0.08);
