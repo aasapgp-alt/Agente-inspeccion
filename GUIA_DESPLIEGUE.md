@@ -106,7 +106,9 @@ ssh -i <clave> ubuntu@157.151.18.150 "tar -xzf ~/deploy_backend.tar.gz -C ~/ && 
 
 Esto actualiza solo `app/`. **No pisa** el `.env` ni el `docker-compose.yml` del servidor.
 
-> ⚠️ `pack_for_deploy.py` empaqueta toda la raíz, incluidos el `.env` local y los JSON de credenciales, y los descomprime en `~/` del servidor. Por eso aparecen archivos con credenciales en el home de `ubuntu`. Conviene excluirlos en el script (`EXCLUDE_EXTS` / `EXCLUDE_DIRS`) o borrarlos del servidor después de cada deploy.
+> `pack_for_deploy.py` excluye `.env`, `mycreds.txt`, `service_account.json`, `client_secret*.json` y los `.odt`: los secretos nunca viajan en el paquete.
+>
+> Las credenciales de Google que usa el backend (`mycreds.txt`, `service_account.json`, `settings.yaml`, `client_secret*.json`) viven en `~/agente-inspector` del servidor y entran a la imagen al reconstruirla. Por eso el `.dockerignore` **no** debe excluirlas.
 
 ### 4.2 Cambios en `requirements.txt` o en el `Dockerfile`
 

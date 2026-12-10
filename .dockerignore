@@ -1,13 +1,9 @@
+# El backend lee mycreds.txt, service_account.json, settings.yaml y client_secret*.json desde /app: NO excluirlos
 .env
 .env.*
 !.env.example
 *.bak*
 *.key
-mycreds.txt
-service_account.json
-client_secret*.json
-client_secrets.json
-praxis-effort-*.json
 *.odt
 venv/
 frontend/
