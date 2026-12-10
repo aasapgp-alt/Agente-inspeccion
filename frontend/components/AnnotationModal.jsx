@@ -1,12 +1,14 @@
 import React, { useState, useEffect } from 'react';
 import ImageAnnotator from './ImageAnnotator';
 import { API_BASE_URL } from '../services/api';
+import { useToast } from './ToastProvider';
 
 export default function AnnotationModal({ image, token, equipoId, onClose, onSave }) {
   const [annotations, setAnnotations] = useState([]);
   const [comment, setComment] = useState("");
   const [loading, setLoading] = useState(true);
   const [isMaximized, setIsMaximized] = useState(false);
+  const toast = useToast();
 
   // Atajo de teclado para cerrar con Escape
   useEffect(() => {
@@ -91,9 +93,10 @@ export default function AnnotationModal({ image, token, equipoId, onClose, onSav
       localStorage.removeItem(`comment_${image.id}`);
     }
 
-    // 2. Guardar en backend
+    // 2. Guardar en backend. Si falla, el modal queda abierto para reintentar:
+    // antes se cerraba igual y el usuario creía que las marcas estaban guardadas.
     try {
-      await fetch(`${API_BASE_URL}/anotaciones`, {
+      const res = await fetch(`${API_BASE_URL}/anotaciones`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -106,8 +109,13 @@ export default function AnnotationModal({ image, token, equipoId, onClose, onSav
           comentario: updatedComment
         })
       });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
     } catch (err) {
       console.error("Error al guardar anotaciones en el backend:", err);
+      toast.error('No se pudieron guardar las marcas en el servidor. Quedaron en este dispositivo; reintentá "Guardar Marcas".');
+      return;
     }
 
     // 3. Callback y cierre: firma (anotaciones, comentario), igual que ImageAnnotator

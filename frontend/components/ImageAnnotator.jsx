@@ -866,6 +866,8 @@ export default function ImageAnnotator({ imageUrl, initialAnnotations, initialCo
                 annotations={annotations}
                 value={annotation}
                 type={tools[activeTool].type}
+                color={selectedColor}
+                lineWidth={lineWidth}
                 selectors={ALL_SELECTORS}
                 onChange={onChange}
                 onSubmit={onSubmit}
