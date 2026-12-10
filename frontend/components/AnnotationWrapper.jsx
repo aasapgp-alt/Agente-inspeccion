@@ -1,5 +1,5 @@
 'use client';
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import * as fabric from 'fabric';
 
@@ -23,6 +23,8 @@ export default function AnnotationWrapper(props) {
   const [activeAnnotation, setActiveAnnotation] = useState(null);
   const [showEditor, setShowEditor] = useState(false);
   const [editorPosition, setEditorPosition] = useState({ x: 0, y: 0, screenX: 0, screenY: 0 });
+  const editorRef = useRef(null);
+  const [editorCoords, setEditorCoords] = useState(null);
 
   const isDrawingRef = useRef(false);
   const startPointRef = useRef({ x: 0, y: 0 });
@@ -108,13 +110,16 @@ export default function AnnotationWrapper(props) {
       originY: 'center'
     });
 
-    // Triangle sits at the tip, centered horizontally on the endpoint
+    // La punta va en el extremo. fabric.Triangle apunta hacia arriba por defecto:
+    // se rota 90° para que apunte a lo largo de la línea (+x local); sin esto la
+    // punta queda perpendicular y se ve "doblada".
     const triangle = new fabric.Triangle({
       width: headSize,
       height: headSize,
       fill: color,
       left: length - headSize / 2,
       top: 0,
+      angle: 90,
       originX: 'center',
       originY: 'center',
       selectable: false,
@@ -706,6 +711,34 @@ export default function AnnotationWrapper(props) {
     }
   }, [type]);
 
+  // Ubicar el editor flotante siempre dentro de la pantalla: debajo del punto
+  // donde se soltó el mouse si entra, si no arriba, y siempre acotado a los bordes.
+  useLayoutEffect(() => {
+    // useLayoutEffect corre antes del pintado, así que no hace falta resetear coords
+    if (!showEditor) return;
+    const ubicarEditor = () => {
+      const el = editorRef.current;
+      if (!el) return;
+      const margen = 8;
+      const separacion = 12;
+      const { width: anchoEditor, height: altoEditor } = el.getBoundingClientRect();
+      const anchoVista = window.innerWidth;
+      const altoVista = window.innerHeight;
+
+      let left = editorPosition.screenX - anchoEditor / 2;
+      let top = editorPosition.screenY + separacion;
+      if (top + altoEditor > altoVista - margen) {
+        top = editorPosition.screenY - separacion - altoEditor;
+      }
+      left = Math.min(Math.max(left, margen), Math.max(margen, anchoVista - anchoEditor - margen));
+      top = Math.min(Math.max(top, margen), Math.max(margen, altoVista - altoEditor - margen));
+      setEditorCoords({ left, top });
+    };
+    ubicarEditor();
+    window.addEventListener('resize', ubicarEditor);
+    return () => window.removeEventListener('resize', ubicarEditor);
+  }, [showEditor, editorPosition.screenX, editorPosition.screenY]);
+
   const handleEditorChange = (updatedAnn) => {
     setActiveAnnotation(updatedAnn);
   };
@@ -748,13 +781,19 @@ export default function AnnotationWrapper(props) {
 
       {/* Note Editor Overlay — rendered via Portal so position:fixed escapes transform:scale() */}
       {showEditor && activeAnnotation && createPortal(
-        <div style={{
-          position: 'fixed',
-          left: `${editorPosition.screenX}px`,
-          top: `${editorPosition.screenY}px`,
-          zIndex: 9999,
-          transform: 'translate(-50%, 10px)'
-        }}>
+        <div
+          ref={editorRef}
+          style={{
+            position: 'fixed',
+            left: `${editorCoords ? editorCoords.left : editorPosition.screenX}px`,
+            top: `${editorCoords ? editorCoords.top : editorPosition.screenY}px`,
+            zIndex: 9999,
+            maxHeight: 'calc(100vh - 16px)',
+            overflowY: 'auto',
+            // Oculto hasta medirlo, para que no "salte" desde fuera de la pantalla
+            visibility: editorCoords ? 'visible' : 'hidden'
+          }}
+        >
           {renderEditor({
             annotation: activeAnnotation,
             onChange: handleEditorChange,
