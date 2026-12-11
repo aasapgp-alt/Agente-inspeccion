@@ -503,6 +503,50 @@ export const apiService = {
     }
   },
 
+  // --- Administración: vínculo carpeta de Drive ↔ equipo (solo admin) ---
+  _vinculosFetch: async (ruta, token, opciones = {}) => {
+    const response = await fetch(`${API_BASE_URL}/drive/vinculos${ruta}`, {
+      ...opciones,
+      headers: getAuthHeaders(token)
+    });
+    checkAuthStatus(response);
+    const datos = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(datos.detail || 'Error en la operación de carpetas de Drive');
+    return datos;
+  },
+
+  listarVinculosDrive: (token) => apiService._vinculosFetch('', token),
+
+  buscarCarpetasDrive: (texto, token) =>
+    apiService._vinculosFetch(`/buscar?q=${encodeURIComponent(texto)}`, token),
+
+  listarSubcarpetasDrive: (parentId, token) =>
+    apiService._vinculosFetch(`/subcarpetas?parent_id=${encodeURIComponent(parentId)}`, token),
+
+  sugerirCarpetasVinculo: (equipoId, token) =>
+    apiService._vinculosFetch(`/${equipoId}/sugerencias`, token),
+
+  validarCarpetaDrive: (carpeta, token) =>
+    apiService._vinculosFetch('/validar', token, { method: 'POST', body: JSON.stringify({ carpeta }) }),
+
+  vincularCarpetaEquipo: async (equipoId, carpeta, token) => {
+    const datos = await apiService._vinculosFetch(`/${equipoId}`, token, { method: 'PUT', body: JSON.stringify({ carpeta }) });
+    clearCachedEvidencia(equipoId);
+    return datos;
+  },
+
+  reindexarCarpetaEquipo: async (equipoId, token) => {
+    const datos = await apiService._vinculosFetch(`/${equipoId}/reindexar`, token, { method: 'POST' });
+    clearCachedEvidencia(equipoId);
+    return datos;
+  },
+
+  crearCarpetaEquipo: async (equipoId, token) => {
+    const datos = await apiService._vinculosFetch(`/${equipoId}/crear_carpeta`, token, { method: 'POST' });
+    clearCachedEvidencia(equipoId);
+    return datos;
+  },
+
   getDriveAncestro: async (folderId, token) => {
     try {
       const response = await fetch(`${API_BASE_URL}/drive/ancestro?folder_id=${encodeURIComponent(folderId)}`, {

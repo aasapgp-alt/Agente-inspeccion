@@ -1453,9 +1453,17 @@ def indexar_todos_los_equipos(task_id: str = None, progress_store: dict = None) 
         cursor.execute("SELECT id, drive_folder_id FROM equipos WHERE drive_folder_id IS NOT NULL AND drive_folder_id != ''")
         equipos = [(r[0], r[1]) for r in cursor.fetchall()]
         total = len(equipos) or 1
+        from app.services.drive_vinculos_service import es_carpeta_vacia, registrar_error_vinculo, limpiar_error_vinculo
+        drive_disponible = get_drive_instance() is not None
         for idx, (eq_id, folder_id) in enumerate(equipos):
+            if es_carpeta_vacia(folder_id):
+                continue  # marcadores como '**?**': el equipo no tiene carpeta asignada
             if indexar_arbol_equipo(conn, eq_id, folder_id) is not None:
                 indexados += 1
+                limpiar_error_vinculo(conn, eq_id)
+            elif drive_disponible:
+                # Queda visible en Configuración → Carpetas Drive como vínculo inválido
+                registrar_error_vinculo(conn, eq_id, folder_id, "Drive no pudo listar la carpeta (inexistente o sin acceso).")
             if task_id and progress_store is not None and idx % 5 == 0:
                 progress_store[task_id] = {
                     "status": "processing",
