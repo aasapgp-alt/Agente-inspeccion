@@ -1,6 +1,11 @@
 const rawApiUrl = process.env.NEXT_PUBLIC_API_URL || 'http://127.0.0.1:8000/api';
 export const API_BASE_URL = rawApiUrl.replace(/\/+$/, '');
 
+// URL para abrir un plano/documento de Drive a través del backend (cuenta de servicio),
+// así se abre aunque la cuenta de Google del usuario no tenga acceso a la carpeta.
+export const getDriveArchivoUrl = (fileId, token) =>
+  `${API_BASE_URL}/drive/archivo/${encodeURIComponent(fileId)}?token=${encodeURIComponent(token || '')}`;
+
 const getAuthHeaders = (tokenOverride) => {
   const token = tokenOverride || (typeof window !== 'undefined' ? localStorage.getItem('auth_token') : null);
   const headers = { 'Content-Type': 'application/json' };

@@ -194,11 +194,95 @@ def listar_archivos(carpeta_id: str) -> list:
         
     try:
         query = f"'{carpeta_id}' in parents and mimeType!='application/vnd.google-apps.folder' and trashed=false"
-        file_list = drive.ListFile({'q': query}).GetList()
-        return [{"id": file['id'], "title": file['title'], "mimeType": file['mimeType'], "fileSize": int(file.get('fileSize', 0)), "thumbnailLink": file.get('thumbnailLink', '')} for file in file_list]
+        file_list = drive.ListFile({
+            'q': query,
+            'supportsAllDrives': True,
+            'includeItemsFromAllDrives': True
+        }).GetList()
+        resultado = []
+        for file in file_list:
+            f_id = file['id']
+            mime = file.get('mimeType', '')
+            # Los accesos directos a archivos se resuelven al archivo real: el ID del
+            # acceso directo no sirve para abrir ni descargar el documento.
+            if mime == 'application/vnd.google-apps.shortcut':
+                detalles = file.get('shortcutDetails', {}) or {}
+                if detalles.get('targetMimeType') == 'application/vnd.google-apps.folder':
+                    continue
+                f_id = detalles.get('targetId', f_id)
+                mime = detalles.get('targetMimeType', mime)
+            resultado.append({
+                "id": f_id,
+                "title": file['title'],
+                "mimeType": mime,
+                "fileSize": int(file.get('fileSize', 0) or 0),
+                "thumbnailLink": file.get('thumbnailLink', ''),
+                "webViewLink": f"https://drive.google.com/file/d/{f_id}/view",
+            })
+        return resultado
     except Exception as e:
         logger.error(f"Error listando archivos en {carpeta_id}: {e}")
         return []
+
+# Exportación de documentos nativos de Google (no tienen contenido binario descargable)
+_EXPORTACION_GOOGLE = {
+    "application/vnd.google-apps.document": "application/pdf",
+    "application/vnd.google-apps.spreadsheet": "application/pdf",
+    "application/vnd.google-apps.presentation": "application/pdf",
+    "application/vnd.google-apps.drawing": "application/pdf",
+}
+
+# Tipos que el navegador puede mostrar en línea; el resto se descarga
+_MIME_EN_LINEA = ("application/pdf", "image/jpeg", "image/png", "image/gif", "image/webp", "text/plain")
+
+def descargar_archivo(file_id: str) -> Optional[Dict[str, Any]]:
+    """
+    Descarga un archivo de Drive tal cual (sin optimizar) usando la cuenta de servicio,
+    para que cualquier usuario de la app pueda abrir planos y documentos aunque su
+    cuenta de Google no tenga acceso a la carpeta. Resuelve accesos directos y exporta
+    a PDF los documentos nativos de Google. Devuelve {contenido, mime_type, nombre, en_linea}
+    o None si no se pudo obtener.
+    """
+    drive = get_drive_instance()
+    if not drive:
+        logger.error(f"No hay conexión a Drive para descargar el archivo {file_id}")
+        return None
+
+    try:
+        archivo = drive.CreateFile({'id': file_id})
+        archivo.FetchMetadata(fields='id,title,mimeType,shortcutDetails,downloadUrl,exportLinks')
+        mime = archivo.get('mimeType', '')
+        if mime == 'application/vnd.google-apps.shortcut':
+            destino = (archivo.get('shortcutDetails') or {}).get('targetId')
+            if not destino:
+                return None
+            archivo = drive.CreateFile({'id': destino})
+            archivo.FetchMetadata(fields='id,title,mimeType,downloadUrl,exportLinks')
+            mime = archivo.get('mimeType', '')
+
+        nombre = archivo.get('title') or file_id
+        mime_export = _EXPORTACION_GOOGLE.get(mime)
+        if mime_export:
+            archivo.FetchContent(mimetype=mime_export)
+            mime = mime_export
+            if not nombre.lower().endswith('.pdf'):
+                nombre = f"{nombre}.pdf"
+        elif mime.startswith('application/vnd.google-apps.'):
+            logger.error(f"Tipo nativo de Google no exportable: {mime} ({file_id})")
+            return None
+        else:
+            archivo.FetchContent()
+
+        contenido = archivo.content.getvalue() if archivo.content else b""
+        return {
+            "contenido": contenido,
+            "mime_type": mime or "application/octet-stream",
+            "nombre": nombre,
+            "en_linea": mime in _MIME_EN_LINEA,
+        }
+    except Exception as e:
+        logger.error(f"Error descargando archivo {file_id}: {e}")
+        return None
 
 def generar_imagen_mock(file_id: str = "mock_img") -> bytes:
     try:
@@ -1071,6 +1155,7 @@ def _recorrer_archivos_recursivo(folder_id: str, current_path: str, nivel: int =
             "size": f["fileSize"],
             "thumbnail": f.get("thumbnailLink", ""),
             "mimeType": f.get("mimeType", ""),
+            "webViewLink": f.get("webViewLink", ""),
             "sub_ubicacion": sub_ubicacion or current_path.split(" / ")[-1],
             "sub_folder_id": folder_id,
             "path_completo": current_path
@@ -1343,6 +1428,7 @@ def obtener_evidencia_equipo(equipo_id: int, campania_activa: str = "PGP 2026") 
                     "size": f["fileSize"],
                     "thumbnail": f.get("thumbnailLink", ""),
                     "mimeType": mime,
+                    "webViewLink": f.get("webViewLink", ""),
                     "es_plano": True,
                     "sub_ubicacion": "Raíz Equipo",
                     "path_completo": eq_path,
@@ -1362,6 +1448,7 @@ def obtener_evidencia_equipo(equipo_id: int, campania_activa: str = "PGP 2026") 
                     "size": f["size"],
                     "thumbnail": f.get("thumbnail", ""),
                     "mimeType": f.get("mimeType", ""),
+                    "webViewLink": f.get("webViewLink", ""),
                     "sub_ubicacion": f.get("sub_ubicacion", doc_name),
                     "path_completo": f.get("path_completo", doc_path),
                     "es_plano": any(k in f["name"].lower() for k in ["iso", "plano", "dwg", "esquema", "red", "spool", "pro-", "dxf"]),

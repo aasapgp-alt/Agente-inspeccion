@@ -4,7 +4,7 @@ from pydantic import BaseModel
 from app.core.dependencies import get_current_user, get_db
 import sqlite3
 import uuid
-from app.services.drive_service import listar_carpetas, listar_archivos, descargar_imagen, sugerir_carpetas as drive_sugerir_carpetas
+from app.services.drive_service import listar_carpetas, listar_archivos, descargar_imagen, descargar_archivo, sugerir_carpetas as drive_sugerir_carpetas
 
 router = APIRouter(prefix="/api/drive", tags=["drive"])
 
@@ -189,6 +189,29 @@ def get_imagen(
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+@router.get("/archivo/{file_id}")
+def get_archivo(file_id: str, token: Optional[str] = Query(None)):
+    """
+    Sirve un plano o documento técnico de Drive a través de la cuenta de servicio.
+    Acepta el token por query (?token=) para poder abrirse en una pestaña nueva;
+    el AuthMiddleware ya valida firma, sesión activa y usuario activo.
+    """
+    datos = descargar_archivo(file_id)
+    if not datos or not datos["contenido"]:
+        raise HTTPException(status_code=404, detail="No se pudo obtener el archivo desde Drive")
+
+    from urllib.parse import quote
+    disposicion = "inline" if datos["en_linea"] else "attachment"
+    nombre_ascii = datos["nombre"].encode("ascii", "ignore").decode().replace('"', "") or "documento"
+    return Response(
+        content=datos["contenido"],
+        media_type=datos["mime_type"],
+        headers={
+            "Content-Disposition": f'{disposicion}; filename="{nombre_ascii}"; filename*=UTF-8\'\'{quote(datos["nombre"])}',
+            "Cache-Control": "private, max-age=3600",
+        },
+    )
 
 @router.post("/sincronizar")
 def sincronizar_drive(background_tasks: BackgroundTasks, current_user: dict = Depends(get_current_user)):

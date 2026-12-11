@@ -2,7 +2,7 @@
 import { useState, useEffect, useMemo } from 'react';
 import { useAuth } from './AuthProvider';
 import { useToast } from './ToastProvider';
-import { API_BASE_URL, apiService, getCachedEvidencia, setCachedEvidencia } from '../services/api';
+import { API_BASE_URL, apiService, getCachedEvidencia, setCachedEvidencia, getDriveArchivoUrl } from '../services/api';
 import ImageViewerModal from './ImageViewerModal';
 import {
   Cpu,
@@ -527,7 +527,8 @@ export default function EquipoFichaPanel({
             ) : (
               <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
                 {documentosTecnicos.map((doc) => {
-                  const isImageDoc = (doc.mimeType || '').startsWith('image/');
+                  // Solo fotos reales se previsualizan en el visor; los DWG llegan como image/vnd.dwg
+                  const isImageDoc = /^image\/(jpeg|png|gif|webp)$/.test(doc.mimeType || '');
                   return (
                     <div
                       key={doc.id}
@@ -540,14 +541,22 @@ export default function EquipoFichaPanel({
                               Plano
                             </span>
                           )}
-                          <span className="truncate font-medium" title={doc.name}>{doc.name}</span>
+                          <a
+                            href={getDriveArchivoUrl(doc.id, activeToken)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="truncate font-medium hover:underline hover:text-sky-300"
+                            title={`Abrir ${doc.name}`}
+                          >
+                            {doc.name}
+                          </a>
                         </div>
                         {doc.sub_ubicacion && (
                           <div className="text-[10px] text-slate-400 truncate mt-0.5">{doc.sub_ubicacion}</div>
                         )}
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0">
-                        {isImageDoc && (
+                        {isImageDoc ? (
                           <button
                             type="button"
                             onClick={() =>
@@ -560,6 +569,16 @@ export default function EquipoFichaPanel({
                           >
                             Ver
                           </button>
+                        ) : (
+                          <a
+                            href={getDriveArchivoUrl(doc.id, activeToken)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-[10px] font-bold text-emerald-400 hover:underline"
+                            title="Abrir el archivo desde la app (no requiere permisos de Drive)"
+                          >
+                            Ver
+                          </a>
                         )}
                         <a
                           href={doc.webViewLink || `https://drive.google.com/file/d/${doc.id}/view`}
