@@ -160,6 +160,7 @@ from fastapi import Query
 def get_imagen(
     file_id: str, 
     original: bool = Query(False),
+    thumb: bool = Query(False),
     token: Optional[str] = Query(None), 
     db: sqlite3.Connection = Depends(get_db)
 ):
@@ -176,7 +177,11 @@ def get_imagen(
         raise HTTPException(status_code=401, detail="No autorizado")
 
     try:
-        image_content = descargar_imagen(file_id, original=original)
+        if thumb and not original:
+            # Miniatura liviana para grillas (~400 px) en lugar de la versión de 1280 px
+            image_content = descargar_imagen(file_id, max_dim=400, calidad=70)
+        else:
+            image_content = descargar_imagen(file_id, original=original)
         if not image_content:
             raise HTTPException(status_code=404, detail="Imagen no encontrada")
         return Response(
@@ -184,7 +189,7 @@ def get_imagen(
             media_type="image/jpeg",
             headers={
                 "Cache-Control": "public, max-age=604800, immutable",
-                "X-Resolution": "original" if original else "optimized"
+                "X-Resolution": "original" if original else ("thumb" if thumb else "optimized")
             }
         )
     except Exception as e:
@@ -217,6 +222,8 @@ def get_archivo(file_id: str, token: Optional[str] = Query(None)):
 def sincronizar_drive(background_tasks: BackgroundTasks, current_user: dict = Depends(get_current_user)):
     task_id = str(uuid.uuid4())
     sincronizacion_progress[task_id] = {"status": "processing", "progress": 0, "mensaje": "Iniciando sincronización..."}
+    from app.services.drive_service import invalidar_cache_evidencia
+    invalidar_cache_evidencia()
     background_tasks.add_task(bg_task_sincronizar_drive, task_id)
     return {"task_id": task_id}
 
@@ -282,7 +289,9 @@ class FolderCreate(BaseModel):
 def create_folder(folder: FolderCreate, current_user: dict = Depends(get_current_user)):
     try:
         from app.services.drive_service import obtener_o_crear_carpeta_drive
+        from app.services.drive_service import invalidar_cache_evidencia
         folder_id = obtener_o_crear_carpeta_drive(folder.nombre, folder.parent_id)
+        invalidar_cache_evidencia()
         if folder_id == "mock_folder_id" or folder_id == "root":
             return {"id": folder_id, "title": folder.nombre, "message": "Carpeta creada (o modo mock)"}
         return {"id": folder_id, "title": folder.nombre, "message": "Carpeta creada exitosamente"}
@@ -353,6 +362,8 @@ async def upload_file_to_drive(
                     status_code=500,
                     detail="Google Drive no devolvió ID de archivo. Verifique que la carpeta tenga permisos de Editor para la cuenta de servicio."
                 )
+            from app.services.drive_service import invalidar_cache_evidencia
+            invalidar_cache_evidencia()
             return {
                 "id": res["id"],
                 "title": res.get("title", file.filename),
@@ -376,17 +387,19 @@ async def upload_file_to_drive(
 def get_equipo_evidencia(
     equipo_id: int, 
     campania: Optional[str] = Query(None),
+    refrescar: bool = Query(False),
     current_user: dict = Depends(get_current_user)
 ):
     """
     Obtiene la evidencia fotográfica, planos técnicos e histórico de una UT clasificados automáticamente.
     Sincroniza al vuelo en base de datos cualquier subcarpeta o archivo creado recientemente en Drive.
+    Usa una caché de pocos minutos; `refrescar=true` fuerza la consulta a Drive.
     """
     try:
         from app.services.drive_service import obtener_evidencia_equipo
         from app.services.db_service import get_config_value_db
         campania_activa = campania or get_config_value_db("reporte_campania", "PGP 2026")
-        resultado = obtener_evidencia_equipo(equipo_id, campania_activa=campania_activa)
+        resultado = obtener_evidencia_equipo(equipo_id, campania_activa=campania_activa, usar_cache=not refrescar)
         if "error" in resultado and not resultado.get("equipo"):
             raise HTTPException(status_code=404, detail=resultado["error"])
         return resultado

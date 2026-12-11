@@ -4,6 +4,9 @@ import logging
 import re
 import certifi
 import unicodedata
+import copy
+import threading
+import time
 from typing import List, Dict, Optional, Any
 
 import httplib2
@@ -319,6 +322,24 @@ def descargar_imagen(file_id: str, max_dim: Optional[int] = 1280, calidad: int =
                 return f.read()
         except Exception as read_err:
             logger.warning(f"Error leyendo imagen en caché {cache_path}: {read_err}")
+
+    # Si se pide una versión más chica y ya hay en disco una más grande, reducir desde ahí
+    # sin volver a descargar de Drive.
+    if not original and max_dim and max_dim < 1280:
+        for base in (f"{file_id}_1280_80.jpg", f"{file_id}_orig.jpg"):
+            base_path = os.path.join(IMAGE_CACHE_DIR, base)
+            if os.path.exists(base_path) and os.path.getsize(base_path) > 0:
+                try:
+                    from app.utils.image_utils import optimizar_imagen_bytes
+                    with open(base_path, "rb") as f_base:
+                        reducida = optimizar_imagen_bytes(f_base.read(), max_dimension=max_dim, calidad=calidad)
+                    if reducida:
+                        with open(cache_path, "wb") as f_cache:
+                            f_cache.write(reducida)
+                        return reducida
+                except Exception as red_err:
+                    logger.warning(f"No se pudo reducir {base_path}: {red_err}")
+                break
 
     tmp_name = os.path.join(IMAGE_CACHE_DIR, f"{file_id}.tmp")
     try:
@@ -1105,6 +1126,150 @@ def crear_campania_en_equipos_de_empresa(empresa_id: int, campania_nombre: str, 
             progress_store[task_id] = {"status": "failed", "progress": 100, "error": str(e), "mensaje": f"Error general: {str(e)}"}
 
 
+# ---------------------------------------------------------------------------
+# Listado por lotes de Drive (una consulta para muchas carpetas a la vez)
+# ---------------------------------------------------------------------------
+# Antes, la ficha recorría el árbol del equipo carpeta por carpeta: 2 llamadas a
+# Drive por carpeta, en serie (20-30 idas y vueltas de ~300 ms). Ahora se listan
+# los hijos de TODAS las carpetas de un mismo nivel en una sola consulta
+# ("'a' in parents or 'b' in parents ..."), con lo que el árbol completo sale en
+# ~5 llamadas sin importar cuántas subcarpetas tenga.
+
+_CAMPOS_LISTADO_LOTE = (
+    "nextPageToken,"
+    "items(id,title,mimeType,fileSize,thumbnailLink,parents(id),"
+    "shortcutDetails(targetId,targetMimeType))"
+)
+_PADRES_POR_CONSULTA = 40
+_MIME_CARPETA = "application/vnd.google-apps.folder"
+_MIME_ACCESO_DIRECTO = "application/vnd.google-apps.shortcut"
+
+
+def _listar_hijos_lote(drive, parent_ids: List[str]) -> Dict[str, Dict[str, list]]:
+    """
+    Lista carpetas y archivos hijos de varias carpetas con una consulta por bloque.
+    Devuelve {parent_id: {"carpetas": [{id, title}], "archivos": [formato listar_archivos]}}.
+    Los accesos directos se resuelven a su destino, igual que listar_carpetas/listar_archivos.
+    """
+    resultado = {pid: {"carpetas": [], "archivos": []} for pid in parent_ids}
+    vistos = {pid: set() for pid in parent_ids}
+
+    for i in range(0, len(parent_ids), _PADRES_POR_CONSULTA):
+        bloque = parent_ids[i:i + _PADRES_POR_CONSULTA]
+        condicion = " or ".join(f"'{pid}' in parents" for pid in bloque)
+        items = drive.ListFile({
+            'q': f"({condicion}) and trashed=false",
+            'supportsAllDrives': True,
+            'includeItemsFromAllDrives': True,
+            'orderBy': 'title',
+            'fields': _CAMPOS_LISTADO_LOTE,
+        }).GetList()
+
+        for item in items:
+            f_id = item['id']
+            mime = item.get('mimeType', '')
+            if mime == _MIME_ACCESO_DIRECTO:
+                detalles = item.get('shortcutDetails', {}) or {}
+                f_id = detalles.get('targetId', f_id)
+                mime = detalles.get('targetMimeType', mime)
+
+            padres = [p.get('id') for p in (item.get('parents') or [])]
+            for pid in padres:
+                if pid not in resultado or f_id in vistos[pid]:
+                    continue
+                vistos[pid].add(f_id)
+                if mime == _MIME_CARPETA:
+                    resultado[pid]["carpetas"].append({"id": f_id, "title": item['title']})
+                else:
+                    resultado[pid]["archivos"].append({
+                        "id": f_id,
+                        "title": item['title'],
+                        "mimeType": mime,
+                        "fileSize": int(item.get('fileSize', 0) or 0),
+                        "thumbnailLink": item.get('thumbnailLink', ''),
+                        "webViewLink": f"https://drive.google.com/file/d/{f_id}/view",
+                    })
+    return resultado
+
+
+def _construir_arbol_drive(drive, raices: List[str], profundidad: int) -> Dict[str, Dict[str, list]]:
+    """
+    Recorre el árbol de Drive en anchura desde las carpetas raíz, un nivel por consulta,
+    hasta `profundidad` niveles listados. Si Drive falla, devuelve lo obtenido hasta ahí
+    (las carpetas faltantes se consultan en vivo con listar_carpetas/listar_archivos).
+    """
+    arbol: Dict[str, Dict[str, list]] = {}
+    nivel = list(dict.fromkeys(r for r in raices if r))
+    try:
+        for _ in range(profundidad):
+            pendientes = [c for c in nivel if c not in arbol]
+            if not pendientes:
+                break
+            arbol.update(_listar_hijos_lote(drive, pendientes))
+            nivel = [sc["id"] for c in pendientes for sc in arbol[c]["carpetas"]]
+    except Exception as e:
+        logger.error(f"Error listando árbol de Drive por lotes: {e}")
+    return arbol
+
+
+def _hijos_carpetas(folder_id: str, arbol: Optional[Dict[str, Dict[str, list]]]) -> list:
+    if arbol is not None and folder_id in arbol:
+        return arbol[folder_id]["carpetas"]
+    return listar_carpetas(folder_id)
+
+
+def _hijos_archivos(folder_id: str, arbol: Optional[Dict[str, Dict[str, list]]]) -> list:
+    if arbol is not None and folder_id in arbol:
+        return arbol[folder_id]["archivos"]
+    return listar_archivos(folder_id)
+
+
+# ---------------------------------------------------------------------------
+# Caché en memoria de la evidencia por equipo
+# ---------------------------------------------------------------------------
+# Los thumbnailLink de Drive duran algunas horas, así que el TTL se mantiene corto.
+# Se invalida completa al subir archivos o crear carpetas desde la app.
+_CACHE_EVIDENCIA: Dict[tuple, tuple] = {}
+_CACHE_EVIDENCIA_LOCK = threading.Lock()
+_CACHE_EVIDENCIA_TTL = int(os.getenv("EVIDENCIA_CACHE_TTL", "600"))
+_CACHE_EVIDENCIA_MAX = 200
+
+
+def invalidar_cache_evidencia(equipo_id: Optional[int] = None) -> None:
+    """Borra la evidencia cacheada de un equipo, o de todos si no se indica."""
+    with _CACHE_EVIDENCIA_LOCK:
+        if equipo_id is None:
+            _CACHE_EVIDENCIA.clear()
+        else:
+            for clave in [k for k in _CACHE_EVIDENCIA if k[0] == equipo_id]:
+                del _CACHE_EVIDENCIA[clave]
+
+
+def obtener_evidencia_equipo(equipo_id: int, campania_activa: str = "PGP 2026", usar_cache: bool = True) -> dict:
+    """
+    Devuelve la evidencia del equipo (ver _obtener_evidencia_equipo_drive) usando una caché
+    en memoria de corta duración, para que volver a un equipo ya visto sea instantáneo.
+    """
+    clave = (equipo_id, campania_activa)
+    ahora = time.monotonic()
+    if usar_cache and _CACHE_EVIDENCIA_TTL > 0:
+        with _CACHE_EVIDENCIA_LOCK:
+            entrada = _CACHE_EVIDENCIA.get(clave)
+            if entrada and ahora - entrada[0] < _CACHE_EVIDENCIA_TTL:
+                return copy.deepcopy(entrada[1])
+
+    resultado = _obtener_evidencia_equipo_drive(equipo_id, campania_activa=campania_activa)
+
+    if _CACHE_EVIDENCIA_TTL > 0 and "error" not in resultado:
+        with _CACHE_EVIDENCIA_LOCK:
+            if len(_CACHE_EVIDENCIA) >= _CACHE_EVIDENCIA_MAX:
+                # Descartar la entrada más vieja
+                mas_vieja = min(_CACHE_EVIDENCIA, key=lambda k: _CACHE_EVIDENCIA[k][0])
+                del _CACHE_EVIDENCIA[mas_vieja]
+            _CACHE_EVIDENCIA[clave] = (time.monotonic(), copy.deepcopy(resultado))
+    return resultado
+
+
 def _calcular_o_recuperar_path(folder_id: str, cursor) -> str:
     """Obtiene el path_completo desde caché o lo calcula dinámicamente navegando ancestros."""
     try:
@@ -1138,7 +1303,7 @@ def _calcular_o_recuperar_path(folder_id: str, cursor) -> str:
         return ""
 
 
-def _recorrer_archivos_recursivo(folder_id: str, current_path: str, nivel: int = 1, max_nivel: int = 3, sub_ubicacion: str = "") -> list:
+def _recorrer_archivos_recursivo(folder_id: str, current_path: str, nivel: int = 1, max_nivel: int = 3, sub_ubicacion: str = "", arbol: Optional[Dict[str, Dict[str, list]]] = None) -> list:
     """
     Recorre recursivamente una carpeta en Drive para encontrar todos los archivos,
     respetando sub-carpetas (ej: Succión 431-433, Impulsión 431-433, Tramo ACR, etc.).
@@ -1147,7 +1312,7 @@ def _recorrer_archivos_recursivo(folder_id: str, current_path: str, nivel: int =
     archivos_resultado = []
     
     # 1. Listar archivos directos
-    archivos_directos = listar_archivos(folder_id)
+    archivos_directos = _hijos_archivos(folder_id, arbol)
     for f in archivos_directos:
         archivos_resultado.append({
             "id": f["id"],
@@ -1164,14 +1329,14 @@ def _recorrer_archivos_recursivo(folder_id: str, current_path: str, nivel: int =
     # 2. Si nivel < max_nivel, explorar subcarpetas
     if nivel < max_nivel:
         try:
-            subcarpetas = listar_carpetas(folder_id)
+            subcarpetas = _hijos_carpetas(folder_id, arbol)
             for sc in subcarpetas:
                 sc_id = sc["id"]
                 sc_title = sc["title"]
                 sc_path = f"{current_path} / {sc_title}" if current_path else sc_title
                 sc_sub = sub_ubicacion if sub_ubicacion else sc_title
                 archivos_hijos = _recorrer_archivos_recursivo(
-                    sc_id, sc_path, nivel=nivel + 1, max_nivel=max_nivel, sub_ubicacion=sc_sub
+                    sc_id, sc_path, nivel=nivel + 1, max_nivel=max_nivel, sub_ubicacion=sc_sub, arbol=arbol
                 )
                 archivos_resultado.extend(archivos_hijos)
         except Exception as e:
@@ -1180,7 +1345,7 @@ def _recorrer_archivos_recursivo(folder_id: str, current_path: str, nivel: int =
     return archivos_resultado
 
 
-def obtener_evidencia_equipo(equipo_id: int, campania_activa: str = "PGP 2026") -> dict:
+def _obtener_evidencia_equipo_drive(equipo_id: int, campania_activa: str = "PGP 2026") -> dict:
     """
     Obtiene y auto-clasifica en tiempo real toda la evidencia fotográfica, planos técnicos e histórico
     asociado a un equipo específico desde Google Drive, mapeando todos los niveles jerárquicos
@@ -1207,8 +1372,12 @@ def obtener_evidencia_equipo(equipo_id: int, campania_activa: str = "PGP 2026") 
         eq_path = _calcular_o_recuperar_path(folder_id, cursor)
         eq["path_completo"] = eq_path
 
-        # 1. Obtener subcarpetas directas desde Google Drive
-        subcarpetas_drive = listar_carpetas(folder_id)
+        # 1. Obtener subcarpetas directas desde Google Drive (una sola consulta por lote)
+        drive = get_drive_instance()
+        arbol: Optional[Dict[str, Dict[str, list]]] = (
+            _construir_arbol_drive(drive, [folder_id], profundidad=1) if drive else None
+        )
+        subcarpetas_drive = _hijos_carpetas(folder_id, arbol)
         
         # 2. Auto-Upsert en BD de las subcarpetas de primer nivel
         for sc in subcarpetas_drive:
@@ -1254,6 +1423,12 @@ def obtener_evidencia_equipo(equipo_id: int, campania_activa: str = "PGP 2026") 
 
             carpetas_detectadas.append({"id": s_id, "nombre": nombre, "tipo": tipo})
 
+        # 3b. Pre-cargar por niveles el árbol de las carpetas relevantes (campaña, documentación
+        # e histórico): 4 consultas cubren todo lo que recorren los pasos 4, 6 y 7.
+        if drive and arbol is not None:
+            relevantes = [id_campania_activa] + [d["id"] for d in carpetas_doc] + [h["id"] for h in carpetas_hist]
+            arbol.update(_construir_arbol_drive(drive, [r for r in relevantes if r], profundidad=4))
+
         # 4. Explorar campaña activa a TODOS LOS NIVELES
         fotos_campania = []
         secciones_campania = []
@@ -1262,7 +1437,7 @@ def obtener_evidencia_equipo(equipo_id: int, campania_activa: str = "PGP 2026") 
 
         if id_campania_activa:
             camp_path = f"{eq_path} / {nombre_campania_activa}" if eq_path else nombre_campania_activa
-            subcarpetas_activa = listar_carpetas(id_campania_activa)
+            subcarpetas_activa = _hijos_carpetas(id_campania_activa, arbol)
             
             # Upsert de sub-carpetas de campaña
             for sc in subcarpetas_activa:
@@ -1287,7 +1462,7 @@ def obtener_evidencia_equipo(equipo_id: int, campania_activa: str = "PGP 2026") 
                     sc_title = sc["title"]
                     sc_path = f"{camp_path} / {sc_title}"
                     
-                    archivos_sub = _recorrer_archivos_recursivo(sc_id, sc_path, nivel=1, max_nivel=3, sub_ubicacion=sc_title)
+                    archivos_sub = _recorrer_archivos_recursivo(sc_id, sc_path, nivel=1, max_nivel=3, sub_ubicacion=sc_title, arbol=arbol)
                     fotos_sub = [f for f in archivos_sub if f["mimeType"].startswith("image/")]
                     
                     for f in fotos_sub:
@@ -1302,7 +1477,7 @@ def obtener_evidencia_equipo(equipo_id: int, campania_activa: str = "PGP 2026") 
                     })
                 
                 # Archivos sueltos en la raíz de la campaña activa si hubiesen
-                archivos_raiz_camp = listar_archivos(id_campania_activa)
+                archivos_raiz_camp = _hijos_archivos(id_campania_activa, arbol)
                 fotos_raiz_camp = [
                     {
                         "id": f["id"],
@@ -1327,7 +1502,7 @@ def obtener_evidencia_equipo(equipo_id: int, campania_activa: str = "PGP 2026") 
                     })
             else:
                 # Caso plano: Las fotos están directamente dentro de PGP 2026
-                archivos_activa = listar_archivos(id_campania_activa)
+                archivos_activa = _hijos_archivos(id_campania_activa, arbol)
                 for f in archivos_activa:
                     if f.get("mimeType", "").startswith("image/"):
                         fotos_campania.append({
@@ -1404,7 +1579,7 @@ def obtener_evidencia_equipo(equipo_id: int, campania_activa: str = "PGP 2026") 
                     seccion_recomendada_id = id_campania_activa
 
         # 5. Archivos sueltos en la raíz del equipo (fotos de emergencia o planos)
-        archivos_raiz = listar_archivos(folder_id)
+        archivos_raiz = _hijos_archivos(folder_id, arbol)
         documentacion_tecnica = []
 
         for f in archivos_raiz:
@@ -1440,7 +1615,7 @@ def obtener_evidencia_equipo(equipo_id: int, campania_activa: str = "PGP 2026") 
             doc_id = doc["id"]
             doc_name = doc["nombre"]
             doc_path = f"{eq_path} / {doc_name}" if eq_path else doc_name
-            archivos_doc = _recorrer_archivos_recursivo(doc_id, doc_path, nivel=1, max_nivel=3)
+            archivos_doc = _recorrer_archivos_recursivo(doc_id, doc_path, nivel=1, max_nivel=3, arbol=arbol)
             for f in archivos_doc:
                 documentacion_tecnica.append({
                     "id": f["id"],
@@ -1461,7 +1636,7 @@ def obtener_evidencia_equipo(equipo_id: int, campania_activa: str = "PGP 2026") 
             h_id = h["id"]
             h_name = h["nombre"]
             h_path = f"{eq_path} / {h_name}" if eq_path else h_name
-            archivos_h = _recorrer_archivos_recursivo(h_id, h_path, nivel=1, max_nivel=3)
+            archivos_h = _recorrer_archivos_recursivo(h_id, h_path, nivel=1, max_nivel=3, arbol=arbol)
             fotos_h = [
                 {
                     "id": f["id"],

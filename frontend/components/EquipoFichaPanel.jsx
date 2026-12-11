@@ -689,7 +689,9 @@ export default function EquipoFichaPanel({
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-2 gap-2.5 max-h-[490px] overflow-y-auto pr-1">
               {fotosAMostrar.map((img) => {
                 const fallbackUrl = `${API_BASE_URL}/drive/imagen/${img.id}?token=${encodeURIComponent(activeToken || '')}`;
-                const thumbUrl = img.thumbnail || fallbackUrl;
+                // Si el thumbnail de Drive no carga, pedir la miniatura liviana (~400 px), no la de 1280 px
+                const miniaturaUrl = `${fallbackUrl}&thumb=true`;
+                const thumbUrl = img.thumbnail || miniaturaUrl;
                 return (
                   <button
                     key={img.id}
@@ -702,8 +704,8 @@ export default function EquipoFichaPanel({
                       alt={img.name || 'Evidencia'}
                       loading="lazy"
                       onError={(e) => {
-                        if (e.currentTarget.src !== fallbackUrl) {
-                          e.currentTarget.src = fallbackUrl;
+                        if (e.currentTarget.src !== miniaturaUrl) {
+                          e.currentTarget.src = miniaturaUrl;
                         }
                       }}
                       className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
