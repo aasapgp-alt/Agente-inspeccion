@@ -8,12 +8,20 @@ EXCLUDE_DIRS = {
     'reportes', 'docs', 'tests', 'fotos', 'audios'
 }
 
-EXCLUDE_EXTS = {'.pyc', '.pyo', '.pyd', '.tar.gz', '.key', '.bak', '.pdf', '.docx.bak'}
+EXCLUDE_EXTS = {'.pyc', '.pyo', '.pyd', '.tar.gz', '.key', '.bak', '.pdf', '.docx.bak', '.odt'}
+
+# Secretos y credenciales: nunca viajan en el paquete. El deploy solo usa app/;
+# las credenciales del servidor ya están en ~/agente-inspector y no se tocan.
+EXCLUDE_FILES = {'.env', 'mycreds.txt', 'service_account.json', 'client_secrets.json', 'credentials.json', 'token.json'}
+EXCLUDE_PREFIXES = ('.env.', 'client_secret_', 'praxis-effort-')
 
 def should_exclude(path):
     if path.lower().endswith(('.tar.gz', '.tgz')):
         return True
     parts = os.path.normpath(path).split(os.sep)
+    name = parts[-1]
+    if name in EXCLUDE_FILES or (name.startswith(EXCLUDE_PREFIXES) and name != '.env.example'):
+        return True
     for part in parts:
         if part in EXCLUDE_DIRS:
             return True
