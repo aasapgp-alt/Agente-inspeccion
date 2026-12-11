@@ -427,6 +427,7 @@ def init_db():
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_campanias_empresa ON campanias(empresa_id)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_drive_folders_drive_id ON drive_folders_cache(drive_id)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_drive_folders_parent_id ON drive_folders_cache(parent_id)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_inspecciones_equipo ON inspecciones(equipo_id)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_aprendizaje_equipo ON aprendizaje(equipo)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_plan_inspeccion_diaria_fecha ON plan_inspeccion_diaria(usuario_id, fecha)")
         

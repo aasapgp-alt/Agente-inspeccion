@@ -18,7 +18,8 @@ import {
   X,
   AlertCircle,
   ZoomIn,
-  Layers
+  Layers,
+  RefreshCw
 } from 'lucide-react';
 
 function renderFormattedField(val) {
@@ -137,10 +138,8 @@ export default function EquipoFichaPanel({
       setEvidencia(cached);
     } else {
       setLoadingEvidencia(true);
-      fetch(`${API_BASE_URL}/drive/equipo/${equipoId}/evidencia?campania=PGP%202026`, {
-        headers: { Authorization: `Bearer ${activeToken}` }
-      })
-        .then((r) => (r.ok ? r.json() : null))
+      apiService
+        .getEquipoEvidencia(equipoId, activeToken)
         .then((ev) => {
           if (cancelled || !ev) return;
           setEvidencia(ev);
@@ -156,6 +155,22 @@ export default function EquipoFichaPanel({
       cancelled = true;
     };
   }, [equipoId, activeToken]);
+
+  // Vuelve a leer la carpeta del equipo en Drive y actualiza el índice (por si se subieron archivos fuera de la app)
+  const [refrescandoDrive, setRefrescandoDrive] = useState(false);
+  const handleRefrescarDrive = async () => {
+    if (!equipoId || refrescandoDrive) return;
+    setRefrescandoDrive(true);
+    const ev = await apiService.getEquipoEvidencia(equipoId, activeToken, { refrescar: true });
+    if (ev) {
+      setEvidencia(ev);
+      setCachedEvidencia(equipoId, ev);
+      toast?.success?.('Archivos actualizados desde Drive');
+    } else {
+      toast?.error?.('No se pudo actualizar desde Drive');
+    }
+    setRefrescandoDrive(false);
+  };
 
   const inspeccionActiva = useMemo(() => {
     if (!ficha?.inspecciones || ficha.inspecciones.length === 0) return null;
@@ -510,14 +525,26 @@ export default function EquipoFichaPanel({
                 Planos y Doc. Técnica ({documentosTecnicos.length})
               </h4>
               {driveFolderId && (
-                <a
-                  href={`https://drive.google.com/drive/folders/${driveFolderId}`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-[10px] font-bold text-sky-400 hover:underline"
-                >
-                  Carpeta Drive
-                </a>
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={handleRefrescarDrive}
+                    disabled={refrescandoDrive}
+                    title="Volver a leer la carpeta del equipo en Drive"
+                    className="text-[10px] font-bold text-slate-400 hover:text-sky-400 disabled:opacity-50 flex items-center gap-1"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${refrescandoDrive ? 'animate-spin' : ''}`} />
+                    {refrescandoDrive ? 'Actualizando...' : 'Actualizar desde Drive'}
+                  </button>
+                  <a
+                    href={`https://drive.google.com/drive/folders/${driveFolderId}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-[10px] font-bold text-sky-400 hover:underline"
+                  >
+                    Carpeta Drive
+                  </a>
+                </div>
               )}
             </div>
             {loadingEvidencia ? (
@@ -689,7 +716,9 @@ export default function EquipoFichaPanel({
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-2 gap-2.5 max-h-[490px] overflow-y-auto pr-1">
               {fotosAMostrar.map((img) => {
                 const fallbackUrl = `${API_BASE_URL}/drive/imagen/${img.id}?token=${encodeURIComponent(activeToken || '')}`;
-                const thumbUrl = img.thumbnail || fallbackUrl;
+                // Si el thumbnail de Drive no carga, pedir la miniatura liviana (~400 px), no la de 1280 px
+                const miniaturaUrl = `${fallbackUrl}&thumb=true`;
+                const thumbUrl = img.thumbnail || miniaturaUrl;
                 return (
                   <button
                     key={img.id}
@@ -702,8 +731,8 @@ export default function EquipoFichaPanel({
                       alt={img.name || 'Evidencia'}
                       loading="lazy"
                       onError={(e) => {
-                        if (e.currentTarget.src !== fallbackUrl) {
-                          e.currentTarget.src = fallbackUrl;
+                        if (e.currentTarget.src !== miniaturaUrl) {
+                          e.currentTarget.src = miniaturaUrl;
                         }
                       }}
                       className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"

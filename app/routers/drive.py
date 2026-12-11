@@ -16,6 +16,11 @@ def bg_task_sincronizar_drive(task_id: str):
     try:
         with get_db_connection() as conn:
             indexar_todas_las_carpetas_drive(conn, task_id, sincronizacion_progress)
+        # Además de las carpetas, re-indexar los archivos de cada equipo (lo que lee la ficha)
+        from app.services.drive_service import indexar_todos_los_equipos
+        sincronizacion_progress[task_id] = {"status": "processing", "progress": 96, "mensaje": "Indexando archivos de equipos..."}
+        total = indexar_todos_los_equipos(task_id, sincronizacion_progress)
+        sincronizacion_progress[task_id] = {"status": "completed", "progress": 100, "mensaje": f"Sincronización completada. {total} equipos indexados."}
     except Exception as e:
         sincronizacion_progress[task_id] = {"status": "failed", "progress": 100, "mensaje": f"Error: {str(e)}"}
 
@@ -160,6 +165,7 @@ from fastapi import Query
 def get_imagen(
     file_id: str, 
     original: bool = Query(False),
+    thumb: bool = Query(False),
     token: Optional[str] = Query(None), 
     db: sqlite3.Connection = Depends(get_db)
 ):
@@ -176,7 +182,11 @@ def get_imagen(
         raise HTTPException(status_code=401, detail="No autorizado")
 
     try:
-        image_content = descargar_imagen(file_id, original=original)
+        if thumb and not original:
+            # Miniatura liviana para grillas (~400 px) en lugar de la versión de 1280 px
+            image_content = descargar_imagen(file_id, max_dim=400, calidad=70)
+        else:
+            image_content = descargar_imagen(file_id, original=original)
         if not image_content:
             raise HTTPException(status_code=404, detail="Imagen no encontrada")
         return Response(
@@ -184,7 +194,7 @@ def get_imagen(
             media_type="image/jpeg",
             headers={
                 "Cache-Control": "public, max-age=604800, immutable",
-                "X-Resolution": "original" if original else "optimized"
+                "X-Resolution": "original" if original else ("thumb" if thumb else "optimized")
             }
         )
     except Exception as e:
@@ -376,17 +386,19 @@ async def upload_file_to_drive(
 def get_equipo_evidencia(
     equipo_id: int, 
     campania: Optional[str] = Query(None),
+    refrescar: bool = Query(False),
     current_user: dict = Depends(get_current_user)
 ):
     """
     Obtiene la evidencia fotográfica, planos técnicos e histórico de una UT clasificados automáticamente.
     Sincroniza al vuelo en base de datos cualquier subcarpeta o archivo creado recientemente en Drive.
+    Lee del índice en base de datos; `refrescar=true` vuelve a recorrer Drive y actualiza el índice.
     """
     try:
         from app.services.drive_service import obtener_evidencia_equipo
         from app.services.db_service import get_config_value_db
         campania_activa = campania or get_config_value_db("reporte_campania", "PGP 2026")
-        resultado = obtener_evidencia_equipo(equipo_id, campania_activa=campania_activa)
+        resultado = obtener_evidencia_equipo(equipo_id, campania_activa=campania_activa, refrescar=refrescar)
         if "error" in resultado and not resultado.get("equipo"):
             raise HTTPException(status_code=404, detail=resultado["error"])
         return resultado

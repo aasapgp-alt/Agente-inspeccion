@@ -165,11 +165,12 @@ Script: `/usr/local/sbin/inspector-maint.sh` (hay una copia en `scripts/inspecto
 
 | Cuándo (hora Argentina) | Modo | Qué hace |
 | :--- | :--- | :--- |
-| Lunes a sábado, 03:30 | `daily` | Revisa que los 3 contenedores estén arriba; chequea `/api/health` y, si falla 3 veces, reinicia el backend; hace backup completo de Postgres en `~/backups` (guarda 14 días); borra imágenes y caché de Docker de más de 7 días |
+| Lunes a sábado, 03:30 | `daily` | Revisa que los 3 contenedores estén arriba; chequea `/api/health` y, si falla 3 veces, reinicia el backend; hace backup completo de Postgres en `~/backups` (guarda 14 días); borra imágenes y caché de Docker de más de 7 días; sincroniza el índice de Google Drive (`scripts/sincronizar_drive.py`) |
 | Domingo, 04:30 | `weekly` | Todo lo anterior y además reinicia el servidor **solo si** existe `/var/run/reboot-required` |
 
 - Log: `/var/log/inspector-maint.log`
 - Para correrlo a mano: `sudo /usr/local/sbin/inspector-maint.sh daily`
+- Sincronizar solo Drive a mano: `docker exec inspector-backend python scripts/sincronizar_drive.py` (o `--equipo ID` para uno solo). También desde la app con "Actualizar desde Drive" en la ficha.
 - Si actualizás el script del repo, reinstalalo con `sudo install -m 750 scripts/inspector-maint.sh /usr/local/sbin/`.
 
 ### Restaurar un backup de Postgres

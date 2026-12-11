@@ -55,7 +55,15 @@ docker image prune -af --filter "until=168h" >> "$LOG" 2>&1
 docker builder prune -f --filter "until=168h" >> "$LOG" 2>&1
 log "disco: $(df -h / | awk 'NR==2{print $5" usado, "$4" libres"}')"
 
-# 5. Reinicio semanal solo si el sistema lo pide (los contenedores vuelven solos: restart: always)
+# 5. Sincronizar el índice de Google Drive (carpetas y archivos de cada equipo) para que la
+#    ficha de equipo vea también lo subido directo en Drive. Máximo 30 minutos.
+if timeout 1800 docker exec inspector-backend python scripts/sincronizar_drive.py >> "$LOG" 2>&1; then
+  log "sincronización Drive OK"
+else
+  log "WARN sincronización Drive con errores (ver líneas anteriores)"
+fi
+
+# 6. Reinicio semanal solo si el sistema lo pide (los contenedores vuelven solos: restart: always)
 if [ "$MODE" = "weekly" ] && [ -f /var/run/reboot-required ]; then
   log "reboot-required presente: reiniciando el servidor"
   /sbin/shutdown -r +1 "Mantenimiento semanal Agente-Inspector"

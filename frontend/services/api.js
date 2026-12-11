@@ -125,6 +125,24 @@ export const apiService = {
     return response.json().catch(() => ({}));
   },
 
+  // Evidencia de Drive del equipo (fotos, planos, histórico). El backend la lee del índice en BD;
+  // refrescar=true vuelve a recorrer Drive y actualiza el índice.
+  getEquipoEvidencia: async (id, token, { campania = 'PGP 2026', refrescar = false } = {}) => {
+    try {
+      const params = new URLSearchParams({ campania });
+      if (refrescar) params.set('refrescar', 'true');
+      const response = await fetch(`${API_BASE_URL}/drive/equipo/${id}/evidencia?${params.toString()}`, {
+        headers: getAuthHeaders(token)
+      });
+      checkAuthStatus(response);
+      if (!response.ok) return null;
+      return await response.json();
+    } catch (error) {
+      console.warn(`[apiService.getEquipoEvidencia] Error:`, error.message);
+      return null;
+    }
+  },
+
   getEquipoFicha: async (id, token) => {
     try {
       const response = await fetch(`${API_BASE_URL}/equipos/${id}/ficha`, {

@@ -885,7 +885,7 @@ export default function ManualPanel({ equipoId, onChangeTab }) {
                           {activeToken ? (
                             <img 
                               key={`${img.id}-${activeToken}`}
-                              src={img.thumbnail || `${API_BASE_URL}/drive/imagen/${img.id}?token=${activeToken}`} 
+                              src={img.thumbnail || `${API_BASE_URL}/drive/imagen/${img.id}?token=${activeToken}&thumb=true`} 
                               alt={img.name} 
                               loading="lazy"
                               style={{ width: '100%', height: '100%', objectFit: 'cover' }} 
@@ -1067,7 +1067,7 @@ export default function ManualPanel({ equipoId, onChangeTab }) {
                           title={f.name}
                         >
                           <img
-                            src={f.thumbnail || `${API_BASE_URL}/drive/imagen/${f.id}?token=${activeToken}`}
+                            src={f.thumbnail || `${API_BASE_URL}/drive/imagen/${f.id}?token=${activeToken}&thumb=true`}
                             alt={f.name}
                             loading="lazy"
                             style={{ width: '100%', height: '100%', objectFit: 'cover' }}

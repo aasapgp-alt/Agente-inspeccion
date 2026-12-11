@@ -633,6 +633,8 @@ def init_pg_schema():
     CREATE INDEX IF NOT EXISTS idx_reportes_campania ON reportes(campania);
     CREATE INDEX IF NOT EXISTS idx_reportes_fecha ON reportes(fecha_generacion);
     CREATE INDEX IF NOT EXISTS idx_versiones_reporte ON versiones_reportes(tipo, reporte_id);
+    CREATE INDEX IF NOT EXISTS idx_inspecciones_equipo ON inspecciones(equipo_id);
+    CREATE INDEX IF NOT EXISTS idx_drive_folders_parent_id ON drive_folders_cache(parent_id);
     """
     try:
         with get_raw_pg_connection() as conn:
