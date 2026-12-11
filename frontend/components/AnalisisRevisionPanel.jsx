@@ -781,7 +781,7 @@ export default function AnalisisRevisionPanel({
                 const hasAnns = (annotationsMap[img.id]?.length || 0) > 0;
                 const hasComment = !!textoComentario(commentsMap[img.id]).trim();
                 const sinSync = pendientesEquipo.includes(img.id);
-                const fallbackUrl = `${API_BASE_URL}/drive/imagen/${img.id}?token=${encodeURIComponent(activeToken || '')}`;
+                const fallbackUrl = `${API_BASE_URL}/drive/imagen/${img.id}?token=${encodeURIComponent(activeToken || '')}&thumb=true`;
                 const thumbUrl = img.thumbnail || fallbackUrl;
 
                 return (
@@ -848,7 +848,7 @@ export default function AnalisisRevisionPanel({
               <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
                 {selectedImages.map((imgId, idx) => {
                   const img = fotosMap.get(imgId) || { id: imgId, name: `Foto ${idx + 1}` };
-                  const fallbackUrl = `${API_BASE_URL}/drive/imagen/${imgId}?token=${encodeURIComponent(activeToken || '')}`;
+                  const fallbackUrl = `${API_BASE_URL}/drive/imagen/${imgId}?token=${encodeURIComponent(activeToken || '')}&thumb=true`;
                   const thumbUrl = img.thumbnail || fallbackUrl;
                   const annsCount = annotationsMap[imgId]?.length || 0;
 

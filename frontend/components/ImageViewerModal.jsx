@@ -528,7 +528,7 @@ export default function ImageViewerModal({
           {images.map((img, idx) => {
             const imgId = img?.id || img;
             const isCurrent = idx === currentIndex;
-            const itemThumbUrl = img?.thumbnail || img?.thumbnailLink || (img?.data ? img.data : `${API_BASE_URL}/drive/imagen/${imgId}?token=${activeToken}`);
+            const itemThumbUrl = img?.thumbnail || img?.thumbnailLink || (img?.data ? img.data : `${API_BASE_URL}/drive/imagen/${imgId}?token=${activeToken}&thumb=true`);
             return (
               <div
                 key={imgId || idx}

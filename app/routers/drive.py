@@ -16,6 +16,11 @@ def bg_task_sincronizar_drive(task_id: str):
     try:
         with get_db_connection() as conn:
             indexar_todas_las_carpetas_drive(conn, task_id, sincronizacion_progress)
+        # Además de las carpetas, re-indexar los archivos de cada equipo (lo que lee la ficha)
+        from app.services.drive_service import indexar_todos_los_equipos
+        sincronizacion_progress[task_id] = {"status": "processing", "progress": 96, "mensaje": "Indexando archivos de equipos..."}
+        total = indexar_todos_los_equipos(task_id, sincronizacion_progress)
+        sincronizacion_progress[task_id] = {"status": "completed", "progress": 100, "mensaje": f"Sincronización completada. {total} equipos indexados."}
     except Exception as e:
         sincronizacion_progress[task_id] = {"status": "failed", "progress": 100, "mensaje": f"Error: {str(e)}"}
 
@@ -222,8 +227,6 @@ def get_archivo(file_id: str, token: Optional[str] = Query(None)):
 def sincronizar_drive(background_tasks: BackgroundTasks, current_user: dict = Depends(get_current_user)):
     task_id = str(uuid.uuid4())
     sincronizacion_progress[task_id] = {"status": "processing", "progress": 0, "mensaje": "Iniciando sincronización..."}
-    from app.services.drive_service import invalidar_cache_evidencia
-    invalidar_cache_evidencia()
     background_tasks.add_task(bg_task_sincronizar_drive, task_id)
     return {"task_id": task_id}
 
@@ -289,9 +292,7 @@ class FolderCreate(BaseModel):
 def create_folder(folder: FolderCreate, current_user: dict = Depends(get_current_user)):
     try:
         from app.services.drive_service import obtener_o_crear_carpeta_drive
-        from app.services.drive_service import invalidar_cache_evidencia
         folder_id = obtener_o_crear_carpeta_drive(folder.nombre, folder.parent_id)
-        invalidar_cache_evidencia()
         if folder_id == "mock_folder_id" or folder_id == "root":
             return {"id": folder_id, "title": folder.nombre, "message": "Carpeta creada (o modo mock)"}
         return {"id": folder_id, "title": folder.nombre, "message": "Carpeta creada exitosamente"}
@@ -362,8 +363,6 @@ async def upload_file_to_drive(
                     status_code=500,
                     detail="Google Drive no devolvió ID de archivo. Verifique que la carpeta tenga permisos de Editor para la cuenta de servicio."
                 )
-            from app.services.drive_service import invalidar_cache_evidencia
-            invalidar_cache_evidencia()
             return {
                 "id": res["id"],
                 "title": res.get("title", file.filename),
@@ -393,13 +392,13 @@ def get_equipo_evidencia(
     """
     Obtiene la evidencia fotográfica, planos técnicos e histórico de una UT clasificados automáticamente.
     Sincroniza al vuelo en base de datos cualquier subcarpeta o archivo creado recientemente en Drive.
-    Usa una caché de pocos minutos; `refrescar=true` fuerza la consulta a Drive.
+    Lee del índice en base de datos; `refrescar=true` vuelve a recorrer Drive y actualiza el índice.
     """
     try:
         from app.services.drive_service import obtener_evidencia_equipo
         from app.services.db_service import get_config_value_db
         campania_activa = campania or get_config_value_db("reporte_campania", "PGP 2026")
-        resultado = obtener_evidencia_equipo(equipo_id, campania_activa=campania_activa, usar_cache=not refrescar)
+        resultado = obtener_evidencia_equipo(equipo_id, campania_activa=campania_activa, refrescar=refrescar)
         if "error" in resultado and not resultado.get("equipo"):
             raise HTTPException(status_code=404, detail=resultado["error"])
         return resultado
