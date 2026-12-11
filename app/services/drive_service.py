@@ -1367,6 +1367,19 @@ def indexar_arbol_equipo(conn, equipo_id: int, folder_id: str) -> Optional[Dict[
     except Exception:
         return None
     _asegurar_tablas_indice(conn)
+    nuevos = sum(len(n["carpetas"]) + len(n["archivos"]) for n in arbol.values())
+    if nuevos == 0:
+        # Protección contra pérdida de información: si Drive devuelve la carpeta vacía (ej. permisos
+        # revocados o carpeta movida) y antes había contenido, se conserva el índice anterior.
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT total_items FROM drive_indice_equipos WHERE equipo_id = ? AND folder_id = ?", (equipo_id, folder_id))
+            previo = cursor.fetchone()
+            if previo and (previo[0] or 0) > 0:
+                logger.warning(f"Drive devolvió vacía la carpeta del equipo {equipo_id} y el índice tenía {previo[0]} elementos: se conserva el índice anterior.")
+                return _cargar_arbol_db(conn, equipo_id, folder_id)
+        except Exception as e:
+            logger.error(f"Error verificando índice previo del equipo {equipo_id}: {e}")
     try:
         _guardar_arbol_db(conn, equipo_id, folder_id, arbol)
     except Exception as e:
