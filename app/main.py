@@ -29,7 +29,7 @@ if os.getenv("DISABLE_SSL_VERIFY", "").lower() in ("1", "true", "yes"):
     except ImportError:
         pass
 
-from app.routers import auth, equipos, drive, ia, reports, dashboard_pg, libro_completo, jerarquia, libro, libros, anotaciones, settings as settings_router, campanias, audit, itinerarios, inspecciones
+from app.routers import auth, equipos, drive, ia, reports, dashboard_pg, libro_completo, jerarquia, libro, libros, anotaciones, settings as settings_router, campanias, audit, itinerarios, inspecciones, drive_vinculos
 from app.services.db_service import get_db_connection
 from app.core.security import hash_password, verify_access_token
 
@@ -103,6 +103,7 @@ async def shutdown_event():
 # Incluir routers
 app.include_router(auth.router)
 app.include_router(equipos.router)
+app.include_router(drive_vinculos.router)
 app.include_router(drive.router)
 app.include_router(ia.router)
 app.include_router(reports.router)

@@ -2,6 +2,7 @@
 import React, { useState, useEffect } from 'react';
 import { useAuth } from './AuthProvider';
 import { apiService, API_BASE_URL } from '../services/api';
+import DriveVinculosPanel from './DriveVinculosPanel';
 
 export default function SettingsPanel() {
   const { token, user } = useAuth();
@@ -70,6 +71,7 @@ export default function SettingsPanel() {
   const categories = [
     { key: 'general', label: '⚙️ General' },
     { key: 'drive', label: '📁 Google Drive' },
+    ...(user?.rol === 'admin' ? [{ key: 'carpetas_drive', label: '🔗 Carpetas de equipos' }] : []),
     { key: 'ia', label: '🧠 Inteligencia Artificial' },
     { key: 'aprendizaje_ia', label: '🎓 Aprendizajes IA' },
     { key: 'itinerarios', label: '📅 Itinerarios' },
@@ -1195,6 +1197,8 @@ export default function SettingsPanel() {
               )}
 
             </div>
+          ) : activeSubTab === 'carpetas_drive' && isAdmin ? (
+            <DriveVinculosPanel token={token} />
           ) : activeSubTab === 'aprendizaje_ia' ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem', width: '100%', flex: 1 }}>
               <div>
@@ -2051,7 +2055,7 @@ export default function SettingsPanel() {
       </div>
 
       {/* Botones de acción en la parte inferior */}
-      {isAdmin && activeSubTab !== 'campanias' && activeSubTab !== 'aprendizaje_ia' && activeSubTab !== 'itinerarios' && activeSubTab !== 'usuarios' && (
+      {isAdmin && activeSubTab !== 'campanias' && activeSubTab !== 'aprendizaje_ia' && activeSubTab !== 'itinerarios' && activeSubTab !== 'usuarios' && activeSubTab !== 'carpetas_drive' && (
         <div style={{
           display: 'flex',
           justifyContent: 'flex-end',
