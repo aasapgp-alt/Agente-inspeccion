@@ -5,6 +5,7 @@ import ImageViewerModal from './ImageViewerModal';
 import imageCompression from 'browser-image-compression';
 import { Sparkles, Camera, RefreshCw, FileText, ChevronDown, ChevronUp, CheckCircle2, AlertTriangle, ExternalLink, MapPin } from 'lucide-react';
 import { API_BASE_URL, apiService, getCachedEvidencia, setCachedEvidencia, clearCachedEvidencia } from '../services/api';
+import { manejarErrorImagen } from '../utils/reintentoImagen';
 
 const renderVal = (val) => {
   if (!val) return '';
@@ -891,6 +892,7 @@ export default function ManualPanel({ equipoId, onChangeTab }) {
                               src={img.thumbnail || `${API_BASE_URL}/drive/imagen/${img.id}?token=${activeToken}&thumb=true`} 
                               alt={img.name} 
                               loading="lazy"
+                              onError={(e) => manejarErrorImagen(e, `${API_BASE_URL}/drive/imagen/${img.id}?token=${activeToken}&thumb=true`)}
                               style={{ width: '100%', height: '100%', objectFit: 'cover' }} 
                             />
                           ) : null}
@@ -1073,6 +1075,7 @@ export default function ManualPanel({ equipoId, onChangeTab }) {
                             src={f.thumbnail || `${API_BASE_URL}/drive/imagen/${f.id}?token=${activeToken}&thumb=true`}
                             alt={f.name}
                             loading="lazy"
+                            onError={(e) => manejarErrorImagen(e, `${API_BASE_URL}/drive/imagen/${f.id}?token=${activeToken}&thumb=true`)}
                             style={{ width: '100%', height: '100%', objectFit: 'cover' }}
                           />
                         </div>

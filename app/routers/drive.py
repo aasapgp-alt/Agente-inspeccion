@@ -166,39 +166,34 @@ def get_imagen(
     file_id: str, 
     original: bool = Query(False),
     thumb: bool = Query(False),
-    token: Optional[str] = Query(None), 
-    db: sqlite3.Connection = Depends(get_db)
+    token: Optional[str] = Query(None),
 ):
-    if not token:
-        raise HTTPException(status_code=401, detail="Token no provisto")
-    try:
-        from app.core.dependencies import get_user_from_token
-        user_info = get_user_from_token(token)
-        cursor = db.cursor()
-        cursor.execute("SELECT 1 FROM sesiones_activas WHERE token = ? AND user_id = ?", (token, user_info["id"]))
-        if not cursor.fetchone():
-            raise HTTPException(status_code=401, detail="Sesión no válida")
-    except Exception:
-        raise HTTPException(status_code=401, detail="No autorizado")
+    """
+    Sirve una foto de Drive (miniatura, optimizada u original) desde la caché en disco.
+    El AuthMiddleware ya valida el token (?token=), la sesión activa y el usuario: acá no se
+    abre otra conexión a la base, que quedaría retenida durante toda la descarga de Drive.
+    """
+    if thumb and not original:
+        # Miniatura liviana para grillas (~400 px) en lugar de la versión de 1280 px
+        image_content = descargar_imagen(file_id, max_dim=400, calidad=70, mock_si_falla=False)
+    else:
+        image_content = descargar_imagen(file_id, original=original, mock_si_falla=False)
 
-    try:
-        if thumb and not original:
-            # Miniatura liviana para grillas (~400 px) en lugar de la versión de 1280 px
-            image_content = descargar_imagen(file_id, max_dim=400, calidad=70)
-        else:
-            image_content = descargar_imagen(file_id, original=original)
-        if not image_content:
-            raise HTTPException(status_code=404, detail="Imagen no encontrada")
+    if not image_content:
+        # Sin caché: el navegador debe poder reintentar en lugar de guardar la falla una semana
         return Response(
-            content=image_content, 
-            media_type="image/jpeg",
-            headers={
-                "Cache-Control": "public, max-age=604800, immutable",
-                "X-Resolution": "original" if original else ("thumb" if thumb else "optimized")
-            }
+            status_code=503,
+            content=b"",
+            headers={"Cache-Control": "no-store", "Retry-After": "3"},
         )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    return Response(
+        content=image_content, 
+        media_type="image/jpeg",
+        headers={
+            "Cache-Control": "private, max-age=604800, immutable",
+            "X-Resolution": "original" if original else ("thumb" if thumb else "optimized")
+        }
+    )
 
 @router.get("/archivo/{file_id}")
 def get_archivo(file_id: str, token: Optional[str] = Query(None)):

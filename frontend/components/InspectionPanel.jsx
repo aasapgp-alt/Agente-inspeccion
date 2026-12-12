@@ -9,6 +9,7 @@ import ImageViewerModal from './ImageViewerModal';
 import VoiceDictationButton from './VoiceDictationButton';
 import EquipoCopilotDrawer from './EquipoCopilotDrawer';
 import { guardarInspeccionOffline } from '../utils/offlineStore';
+import { manejarErrorImagen } from '../utils/reintentoImagen';
 
 const DRIVE_FALLBACK_FOLDER_ID = '19OdKrn1SLDLSuMj8e73q-8tovcw-CJA_';
 
@@ -1148,6 +1149,7 @@ export default function InspectionPanel({ equipoId, onChangeTab }) {
                                 src={f.thumbnail || `${API_BASE_URL}/drive/imagen/${f.id}?token=${activeToken}&thumb=true`}
                                 alt={f.name}
                                 loading="lazy"
+                                onError={(e) => manejarErrorImagen(e, `${API_BASE_URL}/drive/imagen/${f.id}?token=${activeToken}&thumb=true`)}
                                 style={{ width: '100%', height: '100%', objectFit: 'cover' }}
                               />
                             </div>
@@ -1424,14 +1426,7 @@ export default function InspectionPanel({ equipoId, onChangeTab }) {
                       loading="lazy"
                       referrerPolicy="no-referrer"
                       style={{ width: '100%', height: '100%', objectFit: 'cover', transition: 'transform 0.2s' }}
-                      onError={(e) => {
-                        const fallbackUrl = `${API_BASE_URL}/drive/imagen/${img.id}?token=${activeToken}`;
-                        if (e.currentTarget.src !== fallbackUrl) {
-                          e.currentTarget.src = fallbackUrl;
-                        } else {
-                          e.currentTarget.style.opacity = '0.5';
-                        }
-                      }}
+                      onError={(e) => manejarErrorImagen(e, `${API_BASE_URL}/drive/imagen/${img.id}?token=${activeToken}&thumb=true`)}
                       onLoad={(e) => {
                         e.currentTarget.style.opacity = '1';
                       }}

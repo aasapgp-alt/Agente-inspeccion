@@ -21,6 +21,7 @@ import {
   Layers,
   RefreshCw
 } from 'lucide-react';
+import { manejarErrorImagen } from '../utils/reintentoImagen';
 
 function renderFormattedField(val) {
   if (!val) return null;
@@ -730,11 +731,7 @@ export default function EquipoFichaPanel({
                       src={thumbUrl}
                       alt={img.name || 'Evidencia'}
                       loading="lazy"
-                      onError={(e) => {
-                        if (e.currentTarget.src !== miniaturaUrl) {
-                          e.currentTarget.src = miniaturaUrl;
-                        }
-                      }}
+                      onError={(e) => manejarErrorImagen(e, miniaturaUrl)}
                       className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
                     />
                     <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/40 to-transparent p-1.5">

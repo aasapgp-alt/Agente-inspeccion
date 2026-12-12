@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { ZoomIn, ZoomOut, RotateCw, Maximize2, Minimize2, X, ChevronLeft, ChevronRight, CheckCircle2, Circle, Edit3, Sparkles } from 'lucide-react';
 import { API_BASE_URL } from '../services/api';
+import { manejarErrorImagen } from '../utils/reintentoImagen';
 
 export default function ImageViewerModal({
   image,
@@ -449,9 +450,11 @@ export default function ImageViewerModal({
 
           {/* Fase 2: Imagen HD / Original */}
           <img
+            key={hdImageUrl}
             src={hdImageUrl}
             alt={currentImgName}
             onLoad={() => setIsHdLoaded(true)}
+            onError={(e) => manejarErrorImagen(e)}
             style={{
               maxWidth: '100%',
               maxHeight: '100%',
