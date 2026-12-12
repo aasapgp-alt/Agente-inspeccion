@@ -10,6 +10,7 @@ import os
 import re
 import sqlite3
 import logging
+import threading
 from typing import Generator, Any, Optional
 from contextlib import contextmanager
 
@@ -19,11 +20,18 @@ logger = logging.getLogger(__name__)
 
 # Globales para el pool de Postgres
 _pg_pool = None
+# Cupos del pool: getconn() de psycopg2 falla al instante si el pool está lleno; con este
+# semáforo se espera un cupo libre en lugar de abrir conexiones directas sin límite
+# (eso dejaba a Postgres sin conexiones cuando muchas fotos se pedían a la vez).
+_pg_cupos: Optional[threading.BoundedSemaphore] = None
+_ESPERA_CUPO_SEGUNDOS = float(os.getenv("PG_ESPERA_CUPO_SEGUNDOS", "15"))
+# Conexiones directas (fuera del pool) permitidas como último recurso
+_pg_directas = threading.BoundedSemaphore(int(os.getenv("PG_MAX_CONEXIONES_DIRECTAS", "5")))
 
 
 def init_pg_pool(minconn: int = 1, maxconn: int = 20):
     """Inicializa el pool de conexiones de Neon PostgreSQL."""
-    global _pg_pool
+    global _pg_pool, _pg_cupos
     if not settings.IS_POSTGRES:
         return None
 
@@ -39,6 +47,7 @@ def init_pg_pool(minconn: int = 1, maxconn: int = 20):
                 dsn=settings.DATABASE_URL,
                 cursor_factory=DictCursor
             )
+            _pg_cupos = threading.BoundedSemaphore(maxconn)
             logger.info("Pool de conexiones Neon PostgreSQL inicializado con éxito.")
     except Exception as e:
         logger.error(f"Error al inicializar el pool de conexiones Neon: {e}", exc_info=True)
@@ -229,9 +238,11 @@ class PostgresConnectionWrapper:
     Wrapper sobre la conexión de psycopg2 para proveer compatibilidad
     con la API de sqlite3 (.execute(), .commit(), .rollback(), .cursor()).
     """
-    def __init__(self, raw_conn, pool=None):
+    def __init__(self, raw_conn, pool=None, liberar=None):
         self._raw_conn = raw_conn
         self._pool = pool
+        self._liberar = liberar  # semáforo a liberar al cerrar (cupo del pool o conexión directa)
+        self._cerrada = False
 
     def cursor(self):
         from psycopg2.extras import DictCursor
@@ -250,10 +261,23 @@ class PostgresConnectionWrapper:
         return self._raw_conn.rollback()
 
     def close(self):
-        if self._pool:
-            self._pool.putconn(self._raw_conn)
-        else:
-            self._raw_conn.close()
+        # Idempotente: cerrar dos veces no debe devolver la conexión ni el cupo dos veces
+        if self._cerrada:
+            return
+        self._cerrada = True
+        try:
+            if self._pool:
+                self._pool.putconn(self._raw_conn)
+            else:
+                self._raw_conn.close()
+        except Exception as e:
+            logger.error(f"Error devolviendo conexión PostgreSQL: {e}")
+        finally:
+            if self._liberar is not None:
+                try:
+                    self._liberar.release()
+                except ValueError:
+                    pass
 
     def __enter__(self):
         return self
@@ -266,46 +290,62 @@ class PostgresConnectionWrapper:
         self.close()
 
 
-def get_raw_pg_connection():
-    """Obtiene una conexión directa desde el pool o abre una nueva si el pool no está disponible, validando que esté viva."""
-    global _pg_pool
+def _conexion_directa_pg():
+    """Último recurso fuera del pool, con tope para no agotar max_connections de Postgres."""
     import psycopg2
     from psycopg2.extras import DictCursor
+    if not _pg_directas.acquire(timeout=_ESPERA_CUPO_SEGUNDOS):
+        logger.error("Sin cupo de conexiones PostgreSQL (pool y conexiones directas agotados).")
+        raise RuntimeError("Base de datos ocupada: no hay conexiones disponibles")
+    try:
+        raw_conn = psycopg2.connect(settings.DATABASE_URL, cursor_factory=DictCursor)
+    except Exception as direct_err:
+        _pg_directas.release()
+        logger.error(f"Error abriendo conexión directa PostgreSQL: {direct_err}")
+        raise
+    return PostgresConnectionWrapper(raw_conn, pool=None, liberar=_pg_directas)
+
+
+def get_raw_pg_connection():
+    """Obtiene una conexión del pool (esperando un cupo libre si está lleno), validando que esté viva."""
+    global _pg_pool
+    import psycopg2
 
     if _pg_pool is None or _pg_pool.closed:
         init_pg_pool()
 
-    if _pg_pool:
-        for _ in range(3):
-            raw_conn = None
-            try:
-                raw_conn = _pg_pool.getconn()
-                if raw_conn.closed != 0:
-                    try:
-                        _pg_pool.putconn(raw_conn, close=True)
-                    except Exception:
-                        pass
-                    continue
-                with raw_conn.cursor() as test_cur:
-                    test_cur.execute("SELECT 1")
-                return PostgresConnectionWrapper(raw_conn, pool=_pg_pool)
-            except (psycopg2.OperationalError, psycopg2.InterfaceError, Exception) as conn_err:
-                logger.warning(f"Conexión de PostgreSQL reciclada por inactividad: {conn_err}")
-                if raw_conn:
-                    try:
-                        _pg_pool.putconn(raw_conn, close=True)
-                    except Exception:
-                        pass
-        # Fallback a conexión directa si el pool está agotado o con errores
+    if not _pg_pool or _pg_cupos is None:
+        return _conexion_directa_pg()
+
+    cupos = _pg_cupos
+    if not cupos.acquire(timeout=_ESPERA_CUPO_SEGUNDOS):
+        logger.warning(f"Pool PostgreSQL lleno tras esperar {_ESPERA_CUPO_SEGUNDOS:.0f} s; usando conexión directa.")
+        return _conexion_directa_pg()
+
+    for _ in range(3):
+        raw_conn = None
         try:
-            raw_conn = psycopg2.connect(settings.DATABASE_URL, cursor_factory=DictCursor)
-            return PostgresConnectionWrapper(raw_conn, pool=None)
-        except Exception as direct_err:
-            logger.error(f"Error abriendo conexión directa PostgreSQL: {direct_err}")
-            raise
-    else:
-        raw_conn = psycopg2.connect(settings.DATABASE_URL, cursor_factory=DictCursor)
-        return PostgresConnectionWrapper(raw_conn, pool=None)
+            raw_conn = _pg_pool.getconn()
+            if raw_conn.closed != 0:
+                try:
+                    _pg_pool.putconn(raw_conn, close=True)
+                except Exception:
+                    pass
+                continue
+            with raw_conn.cursor() as test_cur:
+                test_cur.execute("SELECT 1")
+            return PostgresConnectionWrapper(raw_conn, pool=_pg_pool, liberar=cupos)
+        except (psycopg2.OperationalError, psycopg2.InterfaceError, Exception) as conn_err:
+            logger.warning(f"Conexión de PostgreSQL reciclada por inactividad: {conn_err}")
+            if raw_conn:
+                try:
+                    _pg_pool.putconn(raw_conn, close=True)
+                except Exception:
+                    pass
+
+    # El pool falló tres veces (no por estar lleno): liberar el cupo y abrir una directa
+    cupos.release()
+    return _conexion_directa_pg()
 
 
 def get_db_connection():

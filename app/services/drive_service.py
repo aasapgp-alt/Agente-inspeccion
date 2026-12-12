@@ -5,6 +5,8 @@ import re
 import certifi
 import unicodedata
 import time
+import threading
+import uuid
 from typing import List, Dict, Optional, Any
 
 import httplib2
@@ -306,7 +308,127 @@ def generar_imagen_mock(file_id: str = "mock_img") -> bytes:
 IMAGE_CACHE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "data", "cache_drive_images")
 os.makedirs(IMAGE_CACHE_DIR, exist_ok=True)
 
-def descargar_imagen(file_id: str, max_dim: Optional[int] = 1280, calidad: int = 80, original: bool = False) -> bytes:
+# --- Control de concurrencia para descargas de imágenes desde Drive ---
+# httplib2 (el cliente HTTP de PyDrive2) NO es seguro entre hilos: compartir un único
+# objeto Http entre las descargas simultáneas de una grilla produce fallas al azar.
+# Cada hilo usa su propio Http autorizado (patrón recomendado por PyDrive2).
+_http_por_hilo = threading.local()
+# Tope de descargas simultáneas a Drive: evita ocupar todos los hilos del servidor.
+_semaforo_descargas = threading.BoundedSemaphore(max(1, int(os.getenv("DRIVE_DESCARGAS_SIMULTANEAS", "4"))))
+# Un candado por archivo: si dos pedidos piden la misma foto, se descarga una sola vez.
+_candados_archivo: Dict[str, threading.Lock] = {}
+_candados_lock = threading.Lock()
+_REINTENTOS_DESCARGA = 3
+
+
+def _obtener_http_hilo(drive) -> Any:
+    """Devuelve un objeto Http autorizado propio del hilo actual (o None si no se pudo crear)."""
+    http = getattr(_http_por_hilo, "http", None)
+    if http is None:
+        try:
+            http = drive.auth.Get_Http_Object()
+            _http_por_hilo.http = http
+        except Exception as e:
+            logger.warning(f"No se pudo crear un cliente HTTP propio para el hilo: {e}")
+            return None
+    return http
+
+
+def _candado_de_archivo(clave: str) -> threading.Lock:
+    with _candados_lock:
+        candado = _candados_archivo.get(clave)
+        if candado is None:
+            if len(_candados_archivo) > 2000:
+                # Limpieza simple: descartar candados libres para que el dict no crezca sin fin
+                for k in [k for k, c in _candados_archivo.items() if not c.locked()]:
+                    _candados_archivo.pop(k, None)
+            candado = threading.Lock()
+            _candados_archivo[clave] = candado
+        return candado
+
+
+def _leer_cache(ruta: str) -> Optional[bytes]:
+    if os.path.exists(ruta) and os.path.getsize(ruta) > 0:
+        try:
+            with open(ruta, "rb") as f:
+                return f.read()
+        except Exception as read_err:
+            logger.warning(f"Error leyendo imagen en caché {ruta}: {read_err}")
+    return None
+
+
+def _escribir_cache(ruta: str, datos: bytes) -> None:
+    """Escritura atómica: nunca deja un archivo a medio escribir en la caché."""
+    tmp = f"{ruta}.{uuid.uuid4().hex}.part"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(datos)
+        os.replace(tmp, ruta)
+    except Exception as cache_write_err:
+        logger.warning(f"No se pudo escribir en caché {ruta}: {cache_write_err}")
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+
+
+def _es_error_definitivo(error: Exception) -> bool:
+    """Errores en los que reintentar no sirve (archivo inexistente o sin permiso)."""
+    texto = str(error)
+    return any(c in texto for c in ("404", "File not found", "notFound", "403", "insufficientFilePermissions"))
+
+
+def _descargar_bytes_drive(file_id: str) -> Optional[bytes]:
+    """Descarga el contenido crudo de Drive con tope de concurrencia y reintentos."""
+    drive = get_drive_instance()
+    if not drive:
+        return None
+    ultimo_error: Optional[Exception] = None
+    with _semaforo_descargas:
+        for intento in range(1, _REINTENTOS_DESCARGA + 1):
+            tmp_name = os.path.join(IMAGE_CACHE_DIR, f"{file_id}.{uuid.uuid4().hex}.tmp")
+            try:
+                archivo = drive.CreateFile({'id': file_id})
+                http = _obtener_http_hilo(drive)
+                if http is not None:
+                    archivo.http = http
+                archivo.GetContentFile(tmp_name)
+                with open(tmp_name, "rb") as f:
+                    datos = f.read()
+                if datos:
+                    return datos
+                ultimo_error = ValueError("Drive devolvió un archivo vacío")
+            except Exception as e:
+                ultimo_error = e
+                # Un Http con error puede quedar en mal estado: crear uno nuevo en el próximo intento
+                _http_por_hilo.http = None
+                if _es_error_definitivo(e):
+                    break
+            finally:
+                if os.path.exists(tmp_name):
+                    try:
+                        os.remove(tmp_name)
+                    except Exception:
+                        pass
+            if intento < _REINTENTOS_DESCARGA:
+                time.sleep(0.5 * (3 ** (intento - 1)))  # 0,5 s y 1,5 s
+    logger.error(f"Error descargando imagen {file_id} tras {intento} intento(s): {ultimo_error}")
+    return None
+
+
+def descargar_imagen(
+    file_id: str,
+    max_dim: Optional[int] = 1280,
+    calidad: int = 80,
+    original: bool = False,
+    mock_si_falla: bool = True,
+) -> Optional[bytes]:
+    """
+    Devuelve la imagen (optimizada o original) usando la caché en disco y, si falta, Drive.
+    Con mock_si_falla=False devuelve None ante una falla, para que el visor web pueda
+    responder un error sin caché en lugar de una imagen de demostración.
+    """
     if file_id.startswith("mock_"):
         return generar_imagen_mock(file_id)
 
@@ -314,66 +436,54 @@ def descargar_imagen(file_id: str, max_dim: Optional[int] = 1280, calidad: int =
     cache_filename = f"{file_id}_orig.jpg" if original else f"{file_id}_{max_dim or 1280}_{calidad}.jpg"
     cache_path = os.path.join(IMAGE_CACHE_DIR, cache_filename)
 
-    if os.path.exists(cache_path) and os.path.getsize(cache_path) > 0:
+    en_cache = _leer_cache(cache_path)
+    if en_cache:
+        return en_cache
+
+    with _candado_de_archivo(file_id):
+        # Otro pedido pudo haberla generado mientras esperábamos el candado
+        en_cache = _leer_cache(cache_path)
+        if en_cache:
+            return en_cache
+
+        # Si se pide una versión más chica y ya hay en disco una más grande, reducir desde ahí
+        # sin volver a descargar de Drive.
+        if not original and max_dim and max_dim < 1280:
+            for base in (f"{file_id}_1280_80.jpg", f"{file_id}_orig.jpg"):
+                base_bytes = _leer_cache(os.path.join(IMAGE_CACHE_DIR, base))
+                if base_bytes:
+                    try:
+                        from app.utils.image_utils import optimizar_imagen_bytes
+                        reducida = optimizar_imagen_bytes(base_bytes, max_dimension=max_dim, calidad=calidad)
+                        if reducida:
+                            _escribir_cache(cache_path, reducida)
+                            return reducida
+                    except Exception as red_err:
+                        logger.warning(f"No se pudo reducir {base}: {red_err}")
+                    break
+
+        raw_bytes = _descargar_bytes_drive(file_id)
+        if not raw_bytes:
+            if get_drive_instance() is None:
+                logger.warning(f"No hay conexión a Drive para descargar {file_id}.")
+            return generar_imagen_mock(file_id) if mock_si_falla else None
+
         try:
-            with open(cache_path, "rb") as f:
-                return f.read()
-        except Exception as read_err:
-            logger.warning(f"Error leyendo imagen en caché {cache_path}: {read_err}")
+            if original:
+                processed_bytes = raw_bytes
+            else:
+                from app.utils.image_utils import optimizar_imagen_bytes
+                processed_bytes = optimizar_imagen_bytes(raw_bytes, max_dimension=max_dim, calidad=calidad)
+        except Exception as e:
+            logger.error(f"Error procesando imagen {file_id}: {e}")
+            return generar_imagen_mock(file_id) if mock_si_falla else None
 
-    # Si se pide una versión más chica y ya hay en disco una más grande, reducir desde ahí
-    # sin volver a descargar de Drive.
-    if not original and max_dim and max_dim < 1280:
-        for base in (f"{file_id}_1280_80.jpg", f"{file_id}_orig.jpg"):
-            base_path = os.path.join(IMAGE_CACHE_DIR, base)
-            if os.path.exists(base_path) and os.path.getsize(base_path) > 0:
-                try:
-                    from app.utils.image_utils import optimizar_imagen_bytes
-                    with open(base_path, "rb") as f_base:
-                        reducida = optimizar_imagen_bytes(f_base.read(), max_dimension=max_dim, calidad=calidad)
-                    if reducida:
-                        with open(cache_path, "wb") as f_cache:
-                            f_cache.write(reducida)
-                        return reducida
-                except Exception as red_err:
-                    logger.warning(f"No se pudo reducir {base_path}: {red_err}")
-                break
-
-    tmp_name = os.path.join(IMAGE_CACHE_DIR, f"{file_id}.tmp")
-    try:
-        drive = get_drive_instance()
-        if not drive:
-            logger.warning(f"No hay conexión a Drive para descargar {file_id}, usando fallback mock.")
-            return generar_imagen_mock(file_id)
-        file = drive.CreateFile({'id': file_id})
-        file.GetContentFile(tmp_name)
-        
-        with open(tmp_name, "rb") as f:
-            raw_bytes = f.read()
-
-        if original:
-            processed_bytes = raw_bytes
-        else:
-            from app.utils.image_utils import optimizar_imagen_bytes
-            processed_bytes = optimizar_imagen_bytes(raw_bytes, max_dimension=max_dim, calidad=calidad)
+        if not processed_bytes:
+            return generar_imagen_mock(file_id) if mock_si_falla else None
 
         # Guardar en disco para servir en < 15ms en subsiguientes peticiones
-        try:
-            with open(cache_path, "wb") as f_cache:
-                f_cache.write(processed_bytes)
-        except Exception as cache_write_err:
-            logger.warning(f"No se pudo escribir en caché {cache_path}: {cache_write_err}")
-
+        _escribir_cache(cache_path, processed_bytes)
         return processed_bytes
-    except Exception as e:
-        logger.error(f"Error descargando imagen {file_id}: {e}")
-        return generar_imagen_mock(file_id)
-    finally:
-        if os.path.exists(tmp_name):
-            try:
-                os.remove(tmp_name)
-            except Exception:
-                pass
 
 def subir_archivo(ruta_local: str, nombre: str, carpeta_id: str) -> dict:
     try:

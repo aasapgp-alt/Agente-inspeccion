@@ -6,6 +6,10 @@ from fastapi.exceptions import HTTPException as FastAPIHTTPException
 from app.core.security import verify_access_token
 from app.services.db_service import get_db_connection
 import logging
+import threading
+import time
+from typing import Any, Dict
+from starlette.concurrency import run_in_threadpool
 
 logger = logging.getLogger(__name__)
 
@@ -18,6 +22,43 @@ EXCLUDED_PATHS = [
     "/api/health",
     "/redoc"
 ]
+
+
+# Las grillas de fotos piden decenas de imágenes por segundo con el mismo token.
+# Se recuerda por unos segundos que la sesión es válida para no consultar la base en cada foto.
+_TTL_SESION_IMAGENES = 20.0
+_sesiones_validas: Dict[str, float] = {}
+_sesiones_lock = threading.Lock()
+
+
+def _sesion_en_cache(token: str) -> bool:
+    with _sesiones_lock:
+        vence = _sesiones_validas.get(token)
+        return vence is not None and vence > time.monotonic()
+
+
+def _guardar_sesion_en_cache(token: str) -> None:
+    ahora = time.monotonic()
+    with _sesiones_lock:
+        if len(_sesiones_validas) > 500:
+            for t in [t for t, v in _sesiones_validas.items() if v <= ahora]:
+                _sesiones_validas.pop(t, None)
+        _sesiones_validas[token] = ahora + _TTL_SESION_IMAGENES
+
+
+def _verificar_sesion_bd(token: str, user_id: Any) -> str:
+    """Devuelve 'ok', 'sesion_invalida' o 'usuario_inactivo'."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT 1 FROM sesiones_activas WHERE token = ? AND user_id = ?", (token, user_id))
+        if not cursor.fetchone():
+            return "sesion_invalida"
+        cursor.execute("SELECT activo FROM usuarios WHERE id = ?", (user_id,))
+        user_row = cursor.fetchone()
+        if not user_row or not user_row["activo"]:
+            return "usuario_inactivo"
+    return "ok"
+
 
 class AuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
@@ -60,25 +101,25 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 payload = verify_access_token(token)
                 user_id = payload.get("id")
                 
-                # Verificar sesión activa y usuario en BD
-                with get_db_connection() as conn:
-                    cursor = conn.cursor()
-                    # Verificar sesión
-                    cursor.execute("SELECT 1 FROM sesiones_activas WHERE token = ? AND user_id = ?", (token, user_id))
-                    if not cursor.fetchone():
-                        return JSONResponse(
-                            status_code=status.HTTP_401_UNAUTHORIZED,
-                            content={"detail": "Sesión inválida, expirada o cerrada"}
-                        )
-                        
-                    # Verificar que el usuario sigue activo
-                    cursor.execute("SELECT activo FROM usuarios WHERE id = ?", (user_id,))
-                    user_row = cursor.fetchone()
-                    if not user_row or not user_row["activo"]:
-                        return JSONResponse(
-                            status_code=status.HTTP_403_FORBIDDEN,
-                            content={"detail": "Usuario desactivado"}
-                        )
+                # Verificar sesión activa y usuario en BD. La consulta es bloqueante: se corre
+                # en el pool de hilos para no frenar el event loop (y con él toda la app).
+                es_imagen = path.startswith("/api/drive/imagen/")
+                if es_imagen and _sesion_en_cache(token):
+                    resultado = "ok"
+                else:
+                    resultado = await run_in_threadpool(_verificar_sesion_bd, token, user_id)
+                    if resultado == "ok" and es_imagen:
+                        _guardar_sesion_en_cache(token)
+                if resultado == "sesion_invalida":
+                    return JSONResponse(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        content={"detail": "Sesión inválida, expirada o cerrada"}
+                    )
+                if resultado == "usuario_inactivo":
+                    return JSONResponse(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        content={"detail": "Usuario desactivado"}
+                    )
             except Exception as e:
                 logger.error(f"Error en middleware de autenticación: {e}")
                 return JSONResponse(
