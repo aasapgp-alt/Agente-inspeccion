@@ -319,6 +319,27 @@ _semaforo_descargas = threading.BoundedSemaphore(max(1, int(os.getenv("DRIVE_DES
 _candados_archivo: Dict[str, threading.Lock] = {}
 _candados_lock = threading.Lock()
 _REINTENTOS_DESCARGA = 3
+# Tamaños que piden el visor (1280) y las grillas (400): al bajar un original se generan ambos
+_TAMANIOS_ESTANDAR = ((1280, 80), (400, 70))
+
+
+def _limpiar_temporales_viejos(antiguedad_segundos: int = 600) -> None:
+    """Borra .tmp/.part que quedaron de descargas cortadas (reinicios, falta de memoria)."""
+    try:
+        limite = time.time() - antiguedad_segundos
+        for nombre in os.listdir(IMAGE_CACHE_DIR):
+            if nombre.endswith((".tmp", ".part")):
+                ruta = os.path.join(IMAGE_CACHE_DIR, nombre)
+                try:
+                    if os.path.getmtime(ruta) < limite:
+                        os.remove(ruta)
+                except Exception:
+                    pass
+    except Exception as e:
+        logger.warning(f"No se pudieron limpiar temporales de la caché de imágenes: {e}")
+
+
+_limpiar_temporales_viejos()
 
 
 def _obtener_http_hilo(drive) -> Any:
@@ -377,6 +398,44 @@ def _es_error_definitivo(error: Exception) -> bool:
     """Errores en los que reintentar no sirve (archivo inexistente o sin permiso)."""
     texto = str(error)
     return any(c in texto for c in ("404", "File not found", "notFound", "403", "insufficientFilePermissions"))
+
+
+def _descargar_miniatura_drive(file_id: str, lado_max: int) -> Optional[bytes]:
+    """
+    Pide a Drive una versión ya reducida de la foto (thumbnailLink con =sNNN) en lugar del
+    original de varios MB. Drive la genera de su lado: baja ~10-50 veces menos datos y el
+    VPS no tiene que decodificar fotos de 12+ MP. Devuelve None si no hay miniatura.
+    """
+    drive = get_drive_instance()
+    if not drive:
+        return None
+    with _semaforo_descargas:
+        try:
+            http = _obtener_http_hilo(drive)
+            archivo = drive.CreateFile({'id': file_id})
+            if http is not None:
+                archivo.http = http
+            archivo.FetchMetadata(fields="thumbnailLink,mimeType")
+            enlace = archivo.get("thumbnailLink") or ""
+            if not enlace or not str(archivo.get("mimeType", "")).startswith("image/"):
+                return None
+            # El enlace termina en =s220: pedir el tamaño que necesitamos (lado mayor)
+            if re.search(r"=s\d+(-[a-z0-9-]+)?$", enlace):
+                enlace = re.sub(r"=s\d+(-[a-z0-9-]+)?$", f"=s{int(lado_max)}", enlace)
+            else:
+                enlace = f"{enlace}=s{int(lado_max)}"
+            cliente = http or httplib2.Http(timeout=20)
+            respuesta, contenido = cliente.request(enlace, "GET")
+            if int(respuesta.status) != 200 or not contenido:
+                return None
+            # Validar que sea una imagen real (JPEG / PNG / WEBP)
+            if not (contenido[:3] == b"\xff\xd8\xff" or contenido[:8] == b"\x89PNG\r\n\x1a\n" or contenido[8:12] == b"WEBP"):
+                return None
+            return contenido
+        except Exception as e:
+            _http_por_hilo.http = None
+            logger.warning(f"Miniatura de Drive no disponible para {file_id} ({e}); se baja el original.")
+            return None
 
 
 def _descargar_bytes_drive(file_id: str) -> Optional[bytes]:
@@ -462,7 +521,14 @@ def descargar_imagen(
                         logger.warning(f"No se pudo reducir {base}: {red_err}")
                     break
 
-        raw_bytes = _descargar_bytes_drive(file_id)
+        raw_bytes = None
+        es_original_drive = False
+        if not original and max_dim:
+            # Primero la versión reducida que genera Drive; el original solo si no hay miniatura
+            raw_bytes = _descargar_miniatura_drive(file_id, max_dim)
+        if not raw_bytes:
+            raw_bytes = _descargar_bytes_drive(file_id)
+            es_original_drive = bool(raw_bytes)
         if not raw_bytes:
             if get_drive_instance() is None:
                 logger.warning(f"No hay conexión a Drive para descargar {file_id}.")
@@ -483,6 +549,22 @@ def descargar_imagen(
 
         # Guardar en disco para servir en < 15ms en subsiguientes peticiones
         _escribir_cache(cache_path, processed_bytes)
+
+        # Si hubo que bajar el original completo, dejar listos también los otros tamaños
+        # estándar para no volver a descargarlo cuando se abra el visor o la grilla.
+        if es_original_drive and not original:
+            for dim, cal in _TAMANIOS_ESTANDAR:
+                if (dim, cal) == (max_dim, calidad):
+                    continue
+                ruta_extra = os.path.join(IMAGE_CACHE_DIR, f"{file_id}_{dim}_{cal}.jpg")
+                if not os.path.exists(ruta_extra):
+                    try:
+                        from app.utils.image_utils import optimizar_imagen_bytes
+                        extra = optimizar_imagen_bytes(raw_bytes, max_dimension=dim, calidad=cal)
+                        if extra:
+                            _escribir_cache(ruta_extra, extra)
+                    except Exception as extra_err:
+                        logger.warning(f"No se pudo generar {dim}px de {file_id}: {extra_err}")
         return processed_bytes
 
 def subir_archivo(ruta_local: str, nombre: str, carpeta_id: str) -> dict:
