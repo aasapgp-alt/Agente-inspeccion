@@ -143,9 +143,13 @@ export default function AnalisisRevisionPanel({
     }
     setRefreshingDrive(true);
     try {
-      const res = await authFetch(`${API_BASE_URL}/drive/equipo/${eqId}/evidencia?campania=PGP%202026`);
-      if (res.ok) {
-        const data = await res.json();
+      // Con forceRefresh el backend vuelve a recorrer Drive y actualiza el índice;
+      // sin él lee del índice en BD (no ve fotos agregadas directo en Drive).
+      const data = await apiService.getEquipoEvidencia(eqId, activeToken, {
+        campania: 'PGP 2026',
+        refrescar: forceRefresh
+      });
+      if (data) {
         setEvidencia(data);
         setCachedEvidencia(eqId, data);
         if (data.seccion_recomendada) setSelectedSubSeccion(data.seccion_recomendada);

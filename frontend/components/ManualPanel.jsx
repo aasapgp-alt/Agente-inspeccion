@@ -102,9 +102,12 @@ export default function ManualPanel({ equipoId, onChangeTab }) {
 
     if (showRefreshNotice) setIsRefreshingEvidence(true);
     try {
-      const res = await authFetch(`${API_BASE_URL}/drive/equipo/${eqId}/evidencia?campania=${encodeURIComponent(campaign)}`);
-      if (res.ok) {
-        const data = await res.json();
+      // La actualización manual pide al backend que vuelva a recorrer Drive y actualice el índice.
+      const data = await apiService.getEquipoEvidencia(eqId, activeToken || token, {
+        campania: campaign,
+        refrescar: showRefreshNotice
+      });
+      if (data) {
         setEvidenciaData(data);
         setCachedEvidencia(eqId, data, campaign);
 
