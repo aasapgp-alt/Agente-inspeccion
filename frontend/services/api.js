@@ -1,4 +1,10 @@
-export const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000/api';
+const rawApiUrl = process.env.NEXT_PUBLIC_API_URL || 'http://127.0.0.1:8000/api';
+export const API_BASE_URL = rawApiUrl.replace(/\/+$/, '');
+
+// URL para abrir un plano/documento de Drive a través del backend (cuenta de servicio),
+// así se abre aunque la cuenta de Google del usuario no tenga acceso a la carpeta.
+export const getDriveArchivoUrl = (fileId, token) =>
+  `${API_BASE_URL}/drive/archivo/${encodeURIComponent(fileId)}?token=${encodeURIComponent(token || '')}`;
 
 const getAuthHeaders = (tokenOverride) => {
   const token = tokenOverride || (typeof window !== 'undefined' ? localStorage.getItem('auth_token') : null);
@@ -79,6 +85,74 @@ export const apiService = {
       return await response.json();
     } catch (error) {
       console.warn(`[apiService.getEquipoById] Error:`, error.message);
+      return null;
+    }
+  },
+
+  // Anotaciones y comentarios de fotos. Lanzan error si el servidor falla, para
+  // que la interfaz pueda avisar y no dar por guardado lo que no se guardó.
+  getAnotaciones: async (equipoId, token) => {
+    const response = await fetch(`${API_BASE_URL}/anotaciones/${equipoId}`, {
+      headers: getAuthHeaders(token)
+    });
+    checkAuthStatus(response);
+    if (!response.ok) {
+      throw new Error(`Error al leer anotaciones (HTTP ${response.status})`);
+    }
+    const data = await response.json();
+    return {
+      anotaciones: data?.anotaciones || {},
+      comentarios: data?.comentarios || {}
+    };
+  },
+
+  guardarAnotaciones: async ({ equipoId, imageId, annotations, comentario }, token) => {
+    const response = await fetch(`${API_BASE_URL}/anotaciones`, {
+      method: 'POST',
+      headers: getAuthHeaders(token),
+      body: JSON.stringify({
+        equipo_id: Number(equipoId),
+        image_id: imageId,
+        annotations: Array.isArray(annotations) ? annotations : [],
+        comentario: typeof comentario === 'string' ? comentario : ''
+      })
+    });
+    checkAuthStatus(response);
+    if (!response.ok) {
+      const errorData = await response.json().catch(() => ({}));
+      throw new Error(errorData.detail || `Error al guardar anotaciones (HTTP ${response.status})`);
+    }
+    return response.json().catch(() => ({}));
+  },
+
+  // Evidencia de Drive del equipo (fotos, planos, histórico). El backend la lee del índice en BD;
+  // refrescar=true vuelve a recorrer Drive y actualiza el índice.
+  getEquipoEvidencia: async (id, token, { campania = 'PGP 2026', refrescar = false } = {}) => {
+    try {
+      const params = new URLSearchParams({ campania });
+      if (refrescar) params.set('refrescar', 'true');
+      const response = await fetch(`${API_BASE_URL}/drive/equipo/${id}/evidencia?${params.toString()}`, {
+        headers: getAuthHeaders(token)
+      });
+      checkAuthStatus(response);
+      if (!response.ok) return null;
+      return await response.json();
+    } catch (error) {
+      console.warn(`[apiService.getEquipoEvidencia] Error:`, error.message);
+      return null;
+    }
+  },
+
+  getEquipoFicha: async (id, token) => {
+    try {
+      const response = await fetch(`${API_BASE_URL}/equipos/${id}/ficha`, {
+        headers: getAuthHeaders(token)
+      });
+      checkAuthStatus(response);
+      if (!response.ok) return null;
+      return await response.json();
+    } catch (error) {
+      console.warn(`[apiService.getEquipoFicha] Error:`, error.message);
       return null;
     }
   },
@@ -429,6 +503,50 @@ export const apiService = {
     }
   },
 
+  // --- Administración: vínculo carpeta de Drive ↔ equipo (solo admin) ---
+  _vinculosFetch: async (ruta, token, opciones = {}) => {
+    const response = await fetch(`${API_BASE_URL}/drive/vinculos${ruta}`, {
+      ...opciones,
+      headers: getAuthHeaders(token)
+    });
+    checkAuthStatus(response);
+    const datos = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(datos.detail || 'Error en la operación de carpetas de Drive');
+    return datos;
+  },
+
+  listarVinculosDrive: (token) => apiService._vinculosFetch('', token),
+
+  buscarCarpetasDrive: (texto, token) =>
+    apiService._vinculosFetch(`/buscar?q=${encodeURIComponent(texto)}`, token),
+
+  listarSubcarpetasDrive: (parentId, token) =>
+    apiService._vinculosFetch(`/subcarpetas?parent_id=${encodeURIComponent(parentId)}`, token),
+
+  sugerirCarpetasVinculo: (equipoId, token) =>
+    apiService._vinculosFetch(`/${equipoId}/sugerencias`, token),
+
+  validarCarpetaDrive: (carpeta, token) =>
+    apiService._vinculosFetch('/validar', token, { method: 'POST', body: JSON.stringify({ carpeta }) }),
+
+  vincularCarpetaEquipo: async (equipoId, carpeta, token) => {
+    const datos = await apiService._vinculosFetch(`/${equipoId}`, token, { method: 'PUT', body: JSON.stringify({ carpeta }) });
+    clearCachedEvidencia(equipoId);
+    return datos;
+  },
+
+  reindexarCarpetaEquipo: async (equipoId, token) => {
+    const datos = await apiService._vinculosFetch(`/${equipoId}/reindexar`, token, { method: 'POST' });
+    clearCachedEvidencia(equipoId);
+    return datos;
+  },
+
+  crearCarpetaEquipo: async (equipoId, token) => {
+    const datos = await apiService._vinculosFetch(`/${equipoId}/crear_carpeta`, token, { method: 'POST' });
+    clearCachedEvidencia(equipoId);
+    return datos;
+  },
+
   getDriveAncestro: async (folderId, token) => {
     try {
       const response = await fetch(`${API_BASE_URL}/drive/ancestro?folder_id=${encodeURIComponent(folderId)}`, {
@@ -509,4 +627,25 @@ export const apiService = {
       throw error;
     }
   }
+};
+
+// CACHÉ EN MEMORIA PARA EVIDENCIA Y FOTOS DE UTs (Persistencia entre pestañas sin re-descargas)
+const evidenciaCache = new Map();
+
+export const getCachedEvidencia = (equipoId, campania = 'PGP 2026') => {
+  if (!equipoId) return null;
+  return evidenciaCache.get(`${equipoId}:${campania}`) || null;
+};
+
+export const setCachedEvidencia = (equipoId, data, campania = 'PGP 2026') => {
+  if (!equipoId || !data) return;
+  evidenciaCache.set(`${equipoId}:${campania}`, data);
+};
+
+export const clearCachedEvidencia = (equipoId = null, campania = null) => {
+  if (equipoId && campania) evidenciaCache.delete(`${equipoId}:${campania}`);
+  else if (equipoId) {
+    for (const key of evidenciaCache.keys()) if (key.startsWith(`${equipoId}:`)) evidenciaCache.delete(key);
+  }
+  else evidenciaCache.clear();
 };

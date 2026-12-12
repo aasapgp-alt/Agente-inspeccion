@@ -4,7 +4,7 @@ from pydantic import BaseModel
 from app.core.dependencies import get_current_user, get_db
 import sqlite3
 import uuid
-from app.services.drive_service import listar_carpetas, listar_archivos, descargar_imagen, sugerir_carpetas as drive_sugerir_carpetas
+from app.services.drive_service import listar_carpetas, listar_archivos, descargar_imagen, descargar_archivo, sugerir_carpetas as drive_sugerir_carpetas
 
 router = APIRouter(prefix="/api/drive", tags=["drive"])
 
@@ -16,6 +16,11 @@ def bg_task_sincronizar_drive(task_id: str):
     try:
         with get_db_connection() as conn:
             indexar_todas_las_carpetas_drive(conn, task_id, sincronizacion_progress)
+        # Además de las carpetas, re-indexar los archivos de cada equipo (lo que lee la ficha)
+        from app.services.drive_service import indexar_todos_los_equipos
+        sincronizacion_progress[task_id] = {"status": "processing", "progress": 96, "mensaje": "Indexando archivos de equipos..."}
+        total = indexar_todos_los_equipos(task_id, sincronizacion_progress)
+        sincronizacion_progress[task_id] = {"status": "completed", "progress": 100, "mensaje": f"Sincronización completada. {total} equipos indexados."}
     except Exception as e:
         sincronizacion_progress[task_id] = {"status": "failed", "progress": 100, "mensaje": f"Error: {str(e)}"}
 
@@ -144,10 +149,6 @@ def list_imagenes(folder_id: str, current_user: dict = Depends(get_current_user)
         for f in archivos:
             if f.get('mimeType', '').startswith('image/'):
                 thumb_url = f.get('thumbnailLink', '')
-                if thumb_url:
-                    encoded_url = urllib.parse.quote(thumb_url)
-                    thumb_url = f"http://localhost:8000/api/drive/proxy_thumbnail?url={encoded_url}"
-                    
                 imagenes.append({
                     "id": f['id'], 
                     "name": f['title'], 
@@ -163,6 +164,8 @@ from fastapi import Query
 @router.get("/imagen/{file_id}")
 def get_imagen(
     file_id: str, 
+    original: bool = Query(False),
+    thumb: bool = Query(False),
     token: Optional[str] = Query(None), 
     db: sqlite3.Connection = Depends(get_db)
 ):
@@ -179,12 +182,46 @@ def get_imagen(
         raise HTTPException(status_code=401, detail="No autorizado")
 
     try:
-        image_content = descargar_imagen(file_id)
+        if thumb and not original:
+            # Miniatura liviana para grillas (~400 px) en lugar de la versión de 1280 px
+            image_content = descargar_imagen(file_id, max_dim=400, calidad=70)
+        else:
+            image_content = descargar_imagen(file_id, original=original)
         if not image_content:
             raise HTTPException(status_code=404, detail="Imagen no encontrada")
-        return Response(content=image_content, media_type="image/jpeg")
+        return Response(
+            content=image_content, 
+            media_type="image/jpeg",
+            headers={
+                "Cache-Control": "public, max-age=604800, immutable",
+                "X-Resolution": "original" if original else ("thumb" if thumb else "optimized")
+            }
+        )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+@router.get("/archivo/{file_id}")
+def get_archivo(file_id: str, token: Optional[str] = Query(None)):
+    """
+    Sirve un plano o documento técnico de Drive a través de la cuenta de servicio.
+    Acepta el token por query (?token=) para poder abrirse en una pestaña nueva;
+    el AuthMiddleware ya valida firma, sesión activa y usuario activo.
+    """
+    datos = descargar_archivo(file_id)
+    if not datos or not datos["contenido"]:
+        raise HTTPException(status_code=404, detail="No se pudo obtener el archivo desde Drive")
+
+    from urllib.parse import quote
+    disposicion = "inline" if datos["en_linea"] else "attachment"
+    nombre_ascii = datos["nombre"].encode("ascii", "ignore").decode().replace('"', "") or "documento"
+    return Response(
+        content=datos["contenido"],
+        media_type=datos["mime_type"],
+        headers={
+            "Content-Disposition": f'{disposicion}; filename="{nombre_ascii}"; filename*=UTF-8\'\'{quote(datos["nombre"])}',
+            "Cache-Control": "private, max-age=3600",
+        },
+    )
 
 @router.post("/sincronizar")
 def sincronizar_drive(background_tasks: BackgroundTasks, current_user: dict = Depends(get_current_user)):
@@ -228,7 +265,7 @@ def sugerir_carpetas_get(equipo_id: str, current_user: dict = Depends(get_curren
         root_folder_id = get_config_value_db("drive_folder_id") or "root"
         
         # drive_sugerir_carpetas will receive both to find the best match
-        sugerencias_raw = drive_sugerir_carpetas(codigo, nombre, root_folder_id)
+        sugerencias_raw = drive_sugerir_carpetas(codigo, nombre, root_folder_id, equipo_id=int(eq['id']))
         
         # Limitar las sugerencias a un máximo de 5 para no dejar un listado muy largo
         sugerencias_raw = sugerencias_raw[:5]
@@ -301,6 +338,23 @@ async def upload_file_to_drive(
         with tempfile.NamedTemporaryFile(delete=False, suffix=f"_{file.filename}") as tmp:
             shutil.copyfileobj(file.file, tmp)
             tmp_path = tmp.name
+
+        # Optimizar imagen antes de subir a Google Drive si corresponde
+        es_imagen = (
+            (file.content_type and file.content_type.startswith("image/")) or
+            any((file.filename or "").lower().endswith(ext) for ext in ('.jpg', '.jpeg', '.png', '.webp', '.bmp'))
+        )
+        if es_imagen:
+            try:
+                from app.utils.image_utils import optimizar_imagen_bytes
+                with open(tmp_path, "rb") as f_in:
+                    raw_in = f_in.read()
+                opt_bytes = optimizar_imagen_bytes(raw_in, max_dimension=1600, calidad=80)
+                if opt_bytes:
+                    with open(tmp_path, "wb") as f_out:
+                        f_out.write(opt_bytes)
+            except Exception as opt_err:
+                logger.warning(f"No se pudo optimizar la imagen antes de subir a Drive ({opt_err}). Continuando con original.")
             
         try:
             res = subir_archivo(tmp_path, file.filename, target_folder_id)
@@ -326,3 +380,31 @@ async def upload_file_to_drive(
     except Exception as e:
         logger.error(f"Error en /api/drive/subir: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Error al subir a Google Drive: {str(e)}")
+
+
+@router.get("/equipo/{equipo_id}/evidencia", response_model=Dict[str, Any])
+def get_equipo_evidencia(
+    equipo_id: int, 
+    campania: Optional[str] = Query(None),
+    refrescar: bool = Query(False),
+    current_user: dict = Depends(get_current_user)
+):
+    """
+    Obtiene la evidencia fotográfica, planos técnicos e histórico de una UT clasificados automáticamente.
+    Sincroniza al vuelo en base de datos cualquier subcarpeta o archivo creado recientemente en Drive.
+    Lee del índice en base de datos; `refrescar=true` vuelve a recorrer Drive y actualiza el índice.
+    """
+    try:
+        from app.services.drive_service import obtener_evidencia_equipo
+        from app.services.db_service import get_config_value_db
+        campania_activa = campania or get_config_value_db("reporte_campania", "PGP 2026")
+        resultado = obtener_evidencia_equipo(equipo_id, campania_activa=campania_activa, refrescar=refrescar)
+        if "error" in resultado and not resultado.get("equipo"):
+            raise HTTPException(status_code=404, detail=resultado["error"])
+        return resultado
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error obteniendo evidencia para equipo {equipo_id}: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Error al obtener evidencia del equipo: {str(e)}")
+

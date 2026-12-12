@@ -5,18 +5,36 @@ import { useAuth } from './AuthProvider';
 import LibroValidationModal from './LibroValidationModal';
 import DriveFolderSelector from './DriveFolderSelector';
 
-export default function Sidebar({ onSelectEquipo, onSelectEmpresa, activeTab, onChangeTab, selectedUbicacionId, onSelectUbicacion }) {
+export default function Sidebar({
+  onSelectEquipo,
+  equipoSeleccionado,
+  onSelectEmpresa,
+  empresaSeleccionada: propEmpresaId,
+  activeTab,
+  onChangeTab,
+  selectedUbicacionId,
+  onSelectUbicacion,
+  isOpenMobile = false,
+  onCloseMobile
+}) {
   const { user, token } = useAuth();
   const [empresas, setEmpresas] = useState([]);
   const [ubicaciones, setUbicaciones] = useState([]);
   
-  const [empresaSeleccionada, setEmpresaSeleccionada] = useState('');
+  const [empresaSeleccionada, setEmpresaSeleccionada] = useState(propEmpresaId ? propEmpresaId.toString() : '');
   const [ubicacionSeleccionada, setUbicacionSeleccionada] = useState('');
 
   const [equipos, setEquipos] = useState([]);
   const [filtro, setFiltro] = useState('TODOS');
+  const [busquedaEquipo, setBusquedaEquipo] = useState('');
   
   const [theme, setTheme] = useState('dark');
+
+  useEffect(() => {
+    if (propEmpresaId !== undefined && propEmpresaId !== null && propEmpresaId !== '') {
+      setEmpresaSeleccionada(propEmpresaId.toString());
+    }
+  }, [propEmpresaId]);
 
   useEffect(() => {
     if (selectedUbicacionId !== undefined && selectedUbicacionId !== null) {
@@ -82,6 +100,8 @@ export default function Sidebar({ onSelectEquipo, onSelectEmpresa, activeTab, on
     setLibroResult(null);
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setGenerandoLibro(false);
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setBusquedaEquipo('');
   }, [ubicacionSeleccionada]);
 
   const handleCancelarLibro = async () => {
@@ -186,8 +206,9 @@ export default function Sidebar({ onSelectEquipo, onSelectEmpresa, activeTab, on
 
   // 1. Cargar Empresas al inicio
   const fetchEmpresas = useCallback(() => {
-    if (!token) return;
-    fetch(`${API_BASE_URL}/empresas`, { headers: { 'Authorization': `Bearer ${token}` } })
+    const activeToken = token || (typeof window !== 'undefined' ? localStorage.getItem('auth_token') : '');
+    if (!activeToken) return;
+    fetch(`${API_BASE_URL}/empresas`, { headers: { 'Authorization': `Bearer ${activeToken}` } })
       .then(res => {
         if (!res.ok) throw new Error("Error fetching empresas");
         return res.json();
@@ -196,8 +217,8 @@ export default function Sidebar({ onSelectEquipo, onSelectEmpresa, activeTab, on
         if (Array.isArray(data)) {
           setEmpresas(data);
           if (data.length > 0 && !empresaSeleccionada) {
-            setEmpresaSeleccionada(data[0].id); // Seleccionar Arauco por defecto
-            if (onSelectEmpresa) onSelectEmpresa(data[0].id);
+            setEmpresaSeleccionada(data[0].id.toString());
+            if (onSelectEmpresa) onSelectEmpresa(data[0].id.toString());
           }
         } else {
           setEmpresas([]);
@@ -207,8 +228,7 @@ export default function Sidebar({ onSelectEquipo, onSelectEmpresa, activeTab, on
         console.error("Error fetching empresas:", err);
         setEmpresas([]);
       });
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [token]);
+  }, [token, empresaSeleccionada, onSelectEmpresa]);
 
   useEffect(() => {
     fetchEmpresas();
@@ -216,8 +236,9 @@ export default function Sidebar({ onSelectEquipo, onSelectEmpresa, activeTab, on
 
   // 2. Cargar Ubicaciones cuando cambia la empresa
   const fetchUbicaciones = useCallback(() => {
-    if (empresaSeleccionada && token) {
-      fetch(`${API_BASE_URL}/ubicaciones?empresa_id=${empresaSeleccionada}`, { headers: { 'Authorization': `Bearer ${token}` } })
+    const activeToken = token || (typeof window !== 'undefined' ? localStorage.getItem('auth_token') : '');
+    if (empresaSeleccionada && activeToken) {
+      fetch(`${API_BASE_URL}/ubicaciones?empresa_id=${empresaSeleccionada}`, { headers: { 'Authorization': `Bearer ${activeToken}` } })
         .then(res => {
           if (!res.ok) throw new Error("Error fetching ubicaciones");
           return res.json();
@@ -225,7 +246,17 @@ export default function Sidebar({ onSelectEquipo, onSelectEmpresa, activeTab, on
         .then(data => {
           if (Array.isArray(data)) {
             setUbicaciones(data);
-            if (data.length > 0) setUbicacionSeleccionada(data[0].id);
+            if (data.length > 0) {
+              setUbicacionSeleccionada(prev => {
+                const exists = data.some(u => u.id.toString() === prev?.toString());
+                const nextVal = exists ? prev : data[0].id.toString();
+                if (onSelectUbicacion && nextVal !== prev) onSelectUbicacion(nextVal);
+                return nextVal;
+              });
+            } else {
+              setUbicacionSeleccionada('');
+              if (onSelectUbicacion) onSelectUbicacion('');
+            }
           } else {
             setUbicaciones([]);
           }
@@ -235,12 +266,11 @@ export default function Sidebar({ onSelectEquipo, onSelectEmpresa, activeTab, on
           setUbicaciones([]);
         });
     } else {
-      // eslint-disable-next-line react-hooks/set-state-in-effect
       setUbicaciones([]);
-      // eslint-disable-next-line react-hooks/set-state-in-effect
       setUbicacionSeleccionada('');
+      if (onSelectUbicacion) onSelectUbicacion('');
     }
-  }, [empresaSeleccionada, token]);
+  }, [empresaSeleccionada, token, onSelectUbicacion]);
 
   useEffect(() => {
     fetchUbicaciones();
@@ -248,17 +278,24 @@ export default function Sidebar({ onSelectEquipo, onSelectEmpresa, activeTab, on
 
   // 3. Cargar Equipos cuando cambia la ubicación
   const fetchEquipos = useCallback(() => {
-    if (ubicacionSeleccionada && token) {
-      fetch(`${API_BASE_URL}/equipos?ubicacion_id=${ubicacionSeleccionada}`, { headers: { 'Authorization': `Bearer ${token}` } })
+    const activeToken = token || (typeof window !== 'undefined' ? localStorage.getItem('auth_token') : '');
+    if (ubicacionSeleccionada && activeToken) {
+      fetch(`${API_BASE_URL}/equipos?ubicacion_id=${ubicacionSeleccionada}`, { headers: { 'Authorization': `Bearer ${activeToken}` } })
         .then(res => res.json())
         .then(data => {
           if (data && data.equipos) {
             setEquipos(data.equipos);
+          } else if (Array.isArray(data)) {
+            setEquipos(data);
+          } else {
+            setEquipos([]);
           }
         })
-        .catch(err => console.error("Error fetching equipos:", err));
+        .catch(err => {
+          console.error("Error fetching equipos:", err);
+          setEquipos([]);
+        });
     } else {
-      // eslint-disable-next-line react-hooks/set-state-in-effect
       setEquipos([]);
     }
   }, [ubicacionSeleccionada, token]);
@@ -441,19 +478,71 @@ export default function Sidebar({ onSelectEquipo, onSelectEmpresa, activeTab, on
     return text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toUpperCase().trim();
   };
 
-  const equiposFiltrados = equipos.filter(e => {
-    const estadoNorm = normalizeText(e.estado_actual);
-    const isPending = estadoNorm === '' || estadoNorm === 'SIN DATOS' || estadoNorm === 'PENDIENTE';
-    
-    if (filtro === 'TODOS') return true;
-    if (filtro === 'PENDIENTE') return isPending;
-    
-    // Comparar otros estados (Bueno, Regular, Critico) con normalización
-    return estadoNorm === normalizeText(filtro);
-  });
+  const getDriveFolderInfo = (equipo) => {
+    if (!equipo) return { order: 999999, prefix: '' };
+    if (equipo.drive_folder_nombre) {
+      const match = equipo.drive_folder_nombre.match(/^(\d+[a-zA-Z]*)[-\s]/);
+      if (match) {
+        const numPart = parseInt(match[1], 10);
+        return {
+          order: isNaN(numPart) ? 999999 : numPart,
+          prefix: `[${match[1]}] `
+        };
+      }
+    }
+    const codeNum = parseInt(equipo.codigo, 10);
+    return {
+      order: isNaN(codeNum) ? 999999 : codeNum,
+      prefix: ''
+    };
+  };
+
+  const equiposFiltrados = equipos
+    .filter(e => {
+      const estadoNorm = normalizeText(e.estado_actual);
+      const isPending = estadoNorm === '' || estadoNorm === 'SIN DATOS' || estadoNorm === 'PENDIENTE';
+      
+      // 1. Filtro por Estado
+      let coincideEstado = true;
+      if (filtro === 'PENDIENTE') coincideEstado = isPending;
+      else if (filtro !== 'TODOS') coincideEstado = (estadoNorm === normalizeText(filtro));
+      
+      if (!coincideEstado) return false;
+
+      // 2. Filtro por Búsqueda de Texto (Nombre, Código, Tag, Material, Carpeta Drive)
+      if (busquedaEquipo.trim()) {
+        const q = normalizeText(busquedaEquipo);
+        const nombre = normalizeText(e.nombre);
+        const codigo = normalizeText(e.codigo);
+        const tag = normalizeText(e.tag);
+        const material = normalizeText(e.material);
+        const driveFolder = normalizeText(e.drive_folder_nombre);
+        return nombre.includes(q) || codigo.includes(q) || tag.includes(q) || material.includes(q) || driveFolder.includes(q);
+      }
+
+      return true;
+    })
+    .sort((a, b) => {
+      const infoA = getDriveFolderInfo(a);
+      const infoB = getDriveFolderInfo(b);
+      if (infoA.order !== infoB.order) {
+        return infoA.order - infoB.order;
+      }
+      return (a.nombre || '').localeCompare(b.nombre || '');
+    });
 
   return (
-    <div className="sidebar glass-panel" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
+    <aside className={`sidebar glass-panel ${isOpenMobile ? 'mobile-open' : ''}`} style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between', position: 'relative' }}>
+      {onCloseMobile && (
+        <button
+          type="button"
+          onClick={onCloseMobile}
+          className="sidebar-close-mobile-btn"
+          title="Cerrar panel lateral"
+        >
+          ✕
+        </button>
+      )}
       <div>
         <div style={{ textAlign: 'center', marginBottom: '2rem', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '0.5rem' }}>
           <a 
@@ -627,6 +716,66 @@ export default function Sidebar({ onSelectEquipo, onSelectEmpresa, activeTab, on
           </select>
         </div>
 
+        <div style={{ marginBottom: '1rem' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.5rem' }}>
+            <label style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>🔍 Buscar equipo:</label>
+            {busquedaEquipo.trim() && (
+              <span style={{ fontSize: '0.72rem', color: 'var(--accent-primary)', fontWeight: 600 }}>
+                {equiposFiltrados.length} {equiposFiltrados.length === 1 ? 'resultado' : 'resultados'}
+              </span>
+            )}
+          </div>
+          <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+            <span style={{ position: 'absolute', left: '10px', color: 'var(--text-secondary)', fontSize: '0.8rem', pointerEvents: 'none', opacity: 0.7 }}>
+              🔎
+            </span>
+            <input 
+              type="text"
+              placeholder="Ej: TK-611, 184..."
+              value={busquedaEquipo}
+              onChange={(e) => setBusquedaEquipo(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') setBusquedaEquipo('');
+              }}
+              style={{
+                width: '100%',
+                paddingLeft: '32px',
+                paddingRight: busquedaEquipo ? '30px' : '10px',
+                paddingTop: '8px',
+                paddingBottom: '8px',
+                fontSize: '0.85rem',
+                borderRadius: '6px'
+              }}
+            />
+            {busquedaEquipo && (
+              <button
+                type="button"
+                onClick={() => setBusquedaEquipo('')}
+                title="Limpiar búsqueda"
+                style={{
+                  position: 'absolute',
+                  right: '8px',
+                  background: 'rgba(255,255,255,0.15)',
+                  border: 'none',
+                  borderRadius: '50%',
+                  width: '18px',
+                  height: '18px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  color: '#ffffff',
+                  cursor: 'pointer',
+                  fontSize: '0.7rem',
+                  lineHeight: 1,
+                  padding: 0
+                }}
+              >
+                ✕
+              </button>
+            )}
+          </div>
+        </div>
+
         <div style={{ marginBottom: '2rem' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.5rem' }}>
             <label style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>Equipo a inspeccionar:</label>
@@ -634,11 +783,22 @@ export default function Sidebar({ onSelectEquipo, onSelectEmpresa, activeTab, on
               <button onClick={handleOpenAddEquipoModal} style={{ background: 'transparent', color: 'var(--accent-primary)', border: 'none', cursor: 'pointer', fontSize: '1.2rem', padding: 0 }}>+</button>
             )}
           </div>
-          <select onChange={(e) => onSelectEquipo(e.target.value)}>
+          <select 
+            value={equipoSeleccionado || ''} 
+            onChange={(e) => onSelectEquipo(e.target.value)}
+          >
             <option value="">-- Seleccionar --</option>
-            {equiposFiltrados.map(e => (
-              <option key={e.id} value={e.id}>{e.nombre} ({e.codigo})</option>
-            ))}
+            {equiposFiltrados.length === 0 && busquedaEquipo.trim() && (
+              <option value="" disabled>-- Sin resultados coincidentes --</option>
+            )}
+            {equiposFiltrados.map(e => {
+              const { prefix } = getDriveFolderInfo(e);
+              return (
+                <option key={e.id} value={e.id}>
+                  {prefix}{e.nombre} ({e.codigo})
+                </option>
+              );
+            })}
           </select>
         </div>
 
@@ -1123,6 +1283,6 @@ export default function Sidebar({ onSelectEquipo, onSelectEmpresa, activeTab, on
           </div>
         </div>
       )}
-    </div>
+    </aside>
   );
 }

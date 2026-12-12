@@ -34,9 +34,13 @@ venv.bak/
 .streamlit/secrets.toml
 .streamlit/
 
-# Databases
+# Databases and Office
 *.sqlite
 *.db
+*.xlsx
+*.xls
+!UT_Arauco.xlsx
+!00_AASA MINUTA PGP.xlsx
 !app/assets/seed_inspecciones.db
 
 # Environments
@@ -88,4 +92,11 @@ Thumbs.db
 # Credenciales específicas de producción
 service_account.json
 mycreds.txt
+*.key
+*.pem
+
+# Archivos de empaquetado y backups
+*.tar.gz
+*.zip
+*.bak
 

@@ -1,7 +1,8 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useMemo } from 'react';
 import { Sparkles } from 'lucide-react';
+import imageCompression from 'browser-image-compression';
 import { useAuth } from './AuthProvider';
-import { apiService, API_BASE_URL } from '../services/api';
+import { apiService, API_BASE_URL, getCachedEvidencia, setCachedEvidencia } from '../services/api';
 import VersionHistoryModal from './VersionHistoryModal';
 import AnnotationModal from './AnnotationModal';
 import ImageViewerModal from './ImageViewerModal';
@@ -24,7 +25,7 @@ const renderVal = (val) => {
   return String(val);
 };
 
-export default function InspectionPanel({ equipoId }) {
+export default function InspectionPanel({ equipoId, onChangeTab }) {
   const { token } = useAuth();
   const activeToken = token || (typeof window !== 'undefined' ? localStorage.getItem('auth_token') : '');
   const [equipo, setEquipo] = useState(null);
@@ -46,14 +47,38 @@ export default function InspectionPanel({ equipoId }) {
   const [items, setItems] = useState({ folders: {}, images: [] });
   const [selectedImages, setSelectedImages] = useState([]);
   const [rootFolderId, setRootFolderId] = useState(null);
+  const cameraInputRef = useRef(null);
+
+  // Evidencia Clasificada Directa por UT (Cero Navegación de Carpetas)
+  const [evidenciaData, setEvidenciaData] = useState(null);
+  const [activeEvidenceChip, setActiveEvidenceChip] = useState('CAMPANIA'); // 'CAMPANIA', 'PLANOS', 'HISTORICO', 'EXPLORADOR'
+  const [selectedSubSeccion, setSelectedSubSeccion] = useState('todas');
+  const [isRefreshingEvidence, setIsRefreshingEvidence] = useState(false);
+
+  const fotosCampaniaFiltradas = useMemo(() => {
+    if (!evidenciaData?.fotos_campania) return items.images || [];
+    if (!selectedSubSeccion || selectedSubSeccion === 'todas') {
+      return evidenciaData.fotos_campania;
+    }
+    const filtradas = evidenciaData.fotos_campania.filter(f => f.sub_ubicacion === selectedSubSeccion);
+    if (filtradas.length === 0 && evidenciaData.fotos_campania.length > 0) {
+      return evidenciaData.fotos_campania;
+    }
+    return filtradas;
+  }, [evidenciaData, selectedSubSeccion, items.images]);
 
   // IA State
   const [analisis, setAnalisis] = useState(null);
   const [historial2024, setHistorial2024] = useState(null);
+  const [inspeccion2026, setInspeccion2026] = useState(null);
+  const [mostrarNuevaRevision, setMostrarNuevaRevision] = useState(false);
+  const [campaniaActiva, setCampaniaActiva] = useState('PGP 2026');
+  const inspeccionCampaniaPendiente = Boolean(inspeccion2026 && ['PENDIENTE', 'NO INSPECCIONADO', 'SIN DATOS', ''].includes(String(inspeccion2026.estado || '').trim().toUpperCase()));
   const [sessionId, setSessionId] = useState(null);
   const [chatMessage, setChatMessage] = useState("");
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+
 
   // States for IA proposed values editable by user
   const [editedEstado, setEditedEstado] = useState("");
@@ -71,14 +96,26 @@ export default function InspectionPanel({ equipoId }) {
   const [annotationsRefreshKey, setAnnotationsRefreshKey] = useState(0);
   const [maximizedPanel, setMaximizedPanel] = useState(null); // 'drive', 'ia', or null
 
-  const cameraInputRef = useRef(null);
-
   const handleCameraCapture = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
+    let fileToUpload = file;
+    try {
+      const options = {
+        maxSizeMB: 0.8,
+        maxWidthOrHeight: 1600,
+        useWebWorker: true,
+        initialQuality: 0.75,
+        fileType: 'image/jpeg'
+      };
+      fileToUpload = await imageCompression(file, options);
+    } catch (compErr) {
+      console.warn('Compresión en cliente omitida o fallida, subiendo original:', compErr);
+    }
+
     const formData = new FormData();
-    formData.append('file', file);
+    formData.append('file', fileToUpload, file.name || 'foto_inspeccion.jpg');
     if (currentFolderId && currentFolderId !== 'root') {
       formData.append('carpeta_id', currentFolderId);
     }
@@ -96,16 +133,18 @@ export default function InspectionPanel({ equipoId }) {
       if (res.ok && data.id) {
         setItems(prev => ({
           ...prev,
-          images: [{ id: data.id, name: data.title || file.name, size: file.size }, ...prev.images]
+          images: [{ id: data.id, name: data.title || file.name, size: fileToUpload.size || file.size }, ...prev.images]
         }));
         setSelectedImages(prev => [...prev, data.id]);
-        alert('📸 Foto subida exitosamente a Google Drive y seleccionada para análisis.');
+        alert('📸 Foto optimizada y subida exitosamente a Google Drive.');
       } else {
         alert('⚠️ Error al subir la foto a Google Drive: ' + (data.detail || 'Error desconocido'));
       }
     } catch (err) {
       console.error('Error subiendo foto:', err);
       alert('Error de red al subir la foto a Google Drive.');
+    } finally {
+      if (cameraInputRef.current) cameraInputRef.current.value = '';
     }
   };
 
@@ -175,54 +214,179 @@ export default function InspectionPanel({ equipoId }) {
   }, [reportState?.estado_generacion, inspeccionId, token]);
 
   const fetchContents = (folderId) => {
+    // Get Folders
     authFetch(`${API_BASE_URL}/drive/carpetas?parent_id=${folderId}`)
       .then(r => r.json())
       .then(data => {
-        setItems(prev => ({ ...prev, folders: data.carpetas }));
-      });
+        setItems(prev => ({ ...prev, folders: data.carpetas || {} }));
+      })
+      .catch(err => console.error("Error fetching folders:", err));
     // Get Images
     authFetch(`${API_BASE_URL}/drive/imagenes?folder_id=${folderId}`)
       .then(r => r.json())
       .then(data => {
-        setItems(prev => ({ ...prev, images: data.imagenes }));
-      });
+        setItems(prev => ({ ...prev, images: data.imagenes || [] }));
+      })
+      .catch(err => console.error("Error fetching images:", err));
+  };
+
+  const fetchEvidencia = async (eqId = equipoId, showRefreshNotice = false, campaign = campaniaActiva) => {
+    if (!eqId) return null;
+
+    // 1. Usar memoria caché inmediata (0ms) si no es actualización manual forzada
+    if (!showRefreshNotice) {
+      const cached = getCachedEvidencia(eqId, campaign);
+      if (cached) {
+        setEvidenciaData(cached);
+        if (cached.seccion_recomendada) {
+          setSelectedSubSeccion(cached.seccion_recomendada);
+        }
+        if (cached.fotos_campania && cached.fotos_campania.length > 0) {
+          setItems(prev => ({ ...prev, images: cached.fotos_campania }));
+        } else if (cached.fotos_historico) {
+          const todasHist = Object.values(cached.fotos_historico).flat();
+          if (todasHist.length > 0) {
+            setItems(prev => ({
+              ...prev,
+              images: (prev.images && prev.images.length > 0) ? prev.images : todasHist
+            }));
+          }
+        }
+        return cached;
+      }
+    }
+
+    if (showRefreshNotice) setIsRefreshingEvidence(true);
+    try {
+      const res = await authFetch(`${API_BASE_URL}/drive/equipo/${eqId}/evidencia?campania=${encodeURIComponent(campaign)}`);
+      if (res.ok) {
+        const data = await res.json();
+        setEvidenciaData(data);
+        setCachedEvidencia(eqId, data, campaign);
+        if (data.seccion_recomendada) {
+          setSelectedSubSeccion(data.seccion_recomendada);
+        }
+        if (data.fotos_campania && data.fotos_campania.length > 0) {
+          setItems(prev => ({
+            ...prev,
+            images: data.fotos_campania
+          }));
+        } else if (data.fotos_historico) {
+          const todasHist = Object.values(data.fotos_historico).flat();
+          if (todasHist.length > 0) {
+            setItems(prev => ({
+              ...prev,
+              images: (prev.images && prev.images.length > 0) ? prev.images : todasHist
+            }));
+          }
+        }
+        return data;
+      }
+    } catch (err) {
+      console.error("Error al obtener evidencia del equipo:", err);
+    } finally {
+      if (showRefreshNotice) setIsRefreshingEvidence(false);
+    }
+    return null;
   };
 
   useEffect(() => {
     if (!equipoId) return;
 
+    let isMounted = true;
     const initializeFolder = async () => {
       setLoading(true);
       try {
-        // 1. Fetch equipo
-        const eqRes = await authFetch(`${API_BASE_URL}/equipos`);
-        const eqData = await eqRes.json();
-        const eq = eqData.equipos.find(e => e.id.toString() === equipoId.toString());
-        setEquipo(eq);
-        setLoading(false);
+        let campaign = 'PGP 2026';
+        try {
+          const settings = await apiService.getSettings(activeToken || token);
+          campaign = (Array.isArray(settings) ? settings : []).find(item => item.clave === 'reporte_campania')?.valor || campaign;
+        } catch (settingsErr) {
+          console.error('Error leyendo la campaña activa:', settingsErr);
+        }
+        const campaignYear = Number(campaign.match(/20\d{2}/)?.[0]) || 2026;
+        if (isMounted) {
+          setCampaniaActiva(campaign);
+        }
+
+        // 1. Fetch equipo directamente por ID
+        let eq = null;
+        try {
+          const eqRes = await authFetch(`${API_BASE_URL}/equipos/${equipoId}`);
+          if (eqRes.ok) {
+            eq = await eqRes.json();
+          }
+        } catch (e) {
+          console.error("Error fetching single equipo:", e);
+        }
+
+        // Fallback a listado general si no se obtuvo por ID
+        if (!eq) {
+          try {
+            const allRes = await authFetch(`${API_BASE_URL}/equipos`);
+            if (allRes.ok) {
+              const allData = await allRes.json();
+              eq = allData?.equipos?.find(e => e.id.toString() === equipoId.toString()) || null;
+            }
+          } catch (e) {
+            console.error("Error fetching all equipos fallback:", e);
+          }
+        }
+
+        if (isMounted && eq) {
+          setEquipo(eq);
+        }
 
         // 2. Fetch root ID if not loaded
         let currentRootId = rootFolderId;
         if (!currentRootId) {
-          const rootRes = await authFetch(`${API_BASE_URL}/drive/root`);
-          const rootData = await rootRes.json();
-          currentRootId = rootData.root_id;
-          setRootFolderId(currentRootId);
+          try {
+            const rootRes = await authFetch(`${API_BASE_URL}/drive/root`);
+            if (rootRes.ok) {
+              const rootData = await rootRes.json();
+              currentRootId = rootData?.root_id;
+              if (isMounted) setRootFolderId(currentRootId);
+            }
+          } catch (e) {
+            console.error("Error fetching root folder:", e);
+          }
         }
 
         // 3. Fetch suggestions
-        const sugRes = await authFetch(`${API_BASE_URL}/drive/sugerir_carpetas?equipo_id=${equipoId}`);
-        const sugData = await sugRes.json();
+        let sugData = null;
+        try {
+          const sugRes = await authFetch(`${API_BASE_URL}/drive/sugerir_carpetas?equipo_id=${equipoId}`);
+          if (sugRes.ok) {
+            sugData = await sugRes.json();
+          }
+        } catch (e) {
+          console.error("Error fetching folder suggestions:", e);
+        }
 
-        setSelectedImages([]);
-        setAnalisis(null);
-        setHistorial2024(null);
-        setIndicacionesPrevias("");
+        if (isMounted) {
+          setSelectedImages([]);
+          setAnalisis(null);
+          setHistorial2024(null);
+          setInspeccion2026(null);
+          setMostrarNuevaRevision(false);
+          setIndicacionesPrevias("");
+        }
+
+        // Detectar una inspección guardada de la campaña actual.
+        try {
+          const actualRes = await authFetch(`${API_BASE_URL}/equipos/${equipoId}/inspeccion/${campaignYear}`);
+          if (actualRes.ok && isMounted) {
+            const actualData = await actualRes.json();
+            setInspeccion2026(actualData);
+          }
+        } catch (actualErr) {
+          console.error(`Error fetching ${campaign} inspection:`, actualErr);
+        }
 
         // Fetch PGP 2024 history for display in the panel
         try {
           const histRes = await authFetch(`${API_BASE_URL}/equipos/${equipoId}/inspeccion/2024`);
-          if (histRes.ok) {
+          if (histRes.ok && isMounted) {
             const histData = await histRes.json();
             setHistorial2024(histData);
           }
@@ -230,32 +394,63 @@ export default function InspectionPanel({ equipoId }) {
           console.error("Error fetching PGP 2024 history:", histErr);
         }
 
-        if (sugData.sugerencias && sugData.sugerencias.length > 0) {
-          setSugerencias(sugData.sugerencias);
+        // Cargar evidencia jerárquica clasificada y auto-posicionar en la subcarpeta del equipo con fotos
+        let evData = null;
+        try {
+          evData = await fetchEvidencia(equipoId, false, campaign);
+          if (evData && isMounted) {
+            if (evData.fotos_campania?.length > 0) {
+              setItems(prev => ({ ...prev, images: evData.fotos_campania }));
+            }
+            if (evData.seccion_recomendada_id) {
+              const targetFolderId = evData.seccion_recomendada_id;
+              setCurrentFolderId(targetFolderId);
+              setFolderHistory([
+                { id: currentRootId || 'root', name: 'Root' },
+                { id: eq?.drive_folder_id || 'parent', name: eq?.nombre || 'Equipo' },
+                { id: targetFolderId, name: evData.seccion_recomendada || 'Campaña' }
+              ]);
+              fetchContents(targetFolderId);
+              return;
+            }
+          }
+        } catch (evErr) {
+          console.error("Error loading hierarchical evidence in initializeFolder:", evErr);
+        }
+
+        if (sugData?.sugerencias && sugData.sugerencias.length > 0) {
+          if (isMounted) setSugerencias(sugData.sugerencias);
           const best = sugData.sugerencias[0];
           if (best.score >= 100) {
-            setCurrentFolderId(best.id);
-            setFolderHistory([{ id: currentRootId || 'root', name: 'Root' }, { id: best.id, name: best.name }]);
-            fetchContents(best.id);
-            setAutoDetected(best);
+            if (isMounted) {
+              setCurrentFolderId(best.id);
+              setFolderHistory([{ id: currentRootId || 'root', name: 'Root' }, { id: best.id, name: best.name }]);
+              fetchContents(best.id);
+              setAutoDetected(best);
+            }
             return;
           }
         }
 
-        setSugerencias(sugData.sugerencias || []);
-        setAutoDetected(null);
-        
-        // Fallback to the PGP directory folder if no highly relevant suggestion is found
-        const fallbackId = DRIVE_FALLBACK_FOLDER_ID;
-        setCurrentFolderId(fallbackId);
-        setFolderHistory([{ id: fallbackId, name: 'Inicio PGP' }]);
-        fetchContents(fallbackId);
+        if (isMounted) {
+          setSugerencias(sugData?.sugerencias || []);
+          setAutoDetected(null);
+          
+          // Fallback to the PGP directory folder if no highly relevant suggestion is found
+          const fallbackId = DRIVE_FALLBACK_FOLDER_ID;
+          setCurrentFolderId(fallbackId);
+          setFolderHistory([{ id: fallbackId, name: 'Inicio PGP' }]);
+          fetchContents(fallbackId);
+        }
       } catch (err) {
         console.error("Error initializing folder for equipo:", err);
+      } finally {
+        if (isMounted) setLoading(false);
       }
     };
 
     initializeFolder();
+    return () => { isMounted = false; };
   }, [equipoId]);
 
   const navigateToFolder = (id, name) => {
@@ -280,6 +475,7 @@ export default function InspectionPanel({ equipoId }) {
   };
 
   const handleAnalizar = async () => {
+    if (inspeccion2026 && !inspeccionCampaniaPendiente && !mostrarNuevaRevision) return;
     if (selectedImages.length === 0) return alert("Selecciona imágenes primero");
     setIsAnalyzing(true);
 
@@ -310,8 +506,21 @@ export default function InspectionPanel({ equipoId }) {
           anotaciones: annotationsMap
         })
       });
-      const data = await res.json();
+      let data = {};
+      try {
+        data = await res.json();
+      } catch (jsonErr) {
+        const rawText = await res.text().catch(() => '');
+        data = { detail: rawText || `Error HTTP ${res.status}: ${res.statusText}` };
+      }
       if (!res.ok) {
+        if (res.status === 401) {
+          alert("Tu sesión ha expirado o se ha reiniciado el servidor. Por favor, vuelve a iniciar sesión.");
+          localStorage.removeItem('auth_token');
+          localStorage.removeItem('user_info');
+          window.location.reload();
+          return;
+        }
         alert("Error del servidor: " + (data.detail || JSON.stringify(data)));
         setIsAnalyzing(false);
         return;
@@ -321,7 +530,7 @@ export default function InspectionPanel({ equipoId }) {
       setHistorial2024(data.historial_2024);
     } catch (e) {
       console.error(e);
-      alert("Error al analizar");
+      alert("Error al analizar: " + (e.message || 'Error de conexión'));
     }
     setIsAnalyzing(false);
   };
@@ -394,6 +603,7 @@ export default function InspectionPanel({ equipoId }) {
 
   const handleGuardar = async (generarPdf = true) => {
     if (!analisis) return;
+    if (inspeccion2026 && !window.confirm(`Ya existe una inspección ${campaniaActiva} para este equipo. ¿Deseas actualizarla con estos datos?`)) return;
     setIsSaving(true);
 
     // Obtener anotaciones locales de las imágenes seleccionadas para guardar en backend
@@ -477,6 +687,7 @@ export default function InspectionPanel({ equipoId }) {
       if (data.inspeccion_id) {
         setInspeccionId(data.inspeccion_id);
       }
+      setInspeccion2026({ estado: editedEstado, diagnostico: editedDiagnostico, acciones: editedAcciones, recomendaciones: editedRecomendaciones });
 
       if (generarPdf) {
         alert(`Guardado y PDF generado: ${data.pdf_status}`);
@@ -531,38 +742,55 @@ export default function InspectionPanel({ equipoId }) {
             {equipo?.area} - Número: {equipo?.numero} {equipo?.material ? `| Material: ${equipo.material}` : ''}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => setShowCopilot(true)}
-          className="btn"
-          style={{
-            background: 'linear-gradient(135deg, rgba(59, 130, 246, 0.2) 0%, rgba(139, 92, 246, 0.2) 100%)',
-            border: '1px solid rgba(59, 130, 246, 0.5)',
-            color: '#93c5fd',
-            display: 'flex',
-            alignItems: 'center',
-            gap: '6px',
-            padding: '0.45rem 0.9rem',
-            fontSize: '0.85rem',
-            fontWeight: 600,
-            borderRadius: '8px',
-            cursor: 'pointer',
-            boxShadow: '0 2px 8px rgba(59, 130, 246, 0.2)',
-            transition: 'all 0.2s ease'
-          }}
-          title="Abrir Copiloto Técnico Gemini para este equipo"
-        >
-          <Sparkles size={16} color="#60a5fa" />
-          <span>Copiloto IA</span>
-        </button>
+        <div style={{ display: 'flex', gap: '0.6rem', alignItems: 'center' }}>
+          {onChangeTab && (
+            <button
+              type="button"
+              onClick={() => onChangeTab('MANUAL')}
+              className="btn btn-secondary"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '6px',
+                padding: '0.45rem 0.9rem',
+                fontSize: '0.85rem',
+                fontWeight: 600,
+                borderRadius: '8px',
+                cursor: 'pointer'
+              }}
+              title="Cambiar a modo de carga manual"
+            >
+              <span>✏️ Carga Manual</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setShowCopilot(true)}
+            className="btn"
+            style={{
+              background: 'linear-gradient(135deg, rgba(59, 130, 246, 0.2) 0%, rgba(139, 92, 246, 0.2) 100%)',
+              border: '1px solid rgba(59, 130, 246, 0.5)',
+              color: '#93c5fd',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '6px',
+              padding: '0.45rem 0.9rem',
+              fontSize: '0.85rem',
+              fontWeight: 600,
+              borderRadius: '8px',
+              cursor: 'pointer',
+              boxShadow: '0 2px 8px rgba(59, 130, 246, 0.2)',
+              transition: 'all 0.2s ease'
+            }}
+            title="Abrir Copiloto Técnico Gemini para este equipo"
+          >
+            <Sparkles size={16} color="#60a5fa" />
+            <span>Copiloto IA</span>
+          </button>
+        </div>
       </div>
 
-      <div style={{
-        display: 'grid',
-        gridTemplateColumns: maximizedPanel ? '1fr' : '1fr 1fr',
-        gap: '1rem',
-        flex: 1
-      }}>
+      <div className={`responsive-two-column-grid ${maximizedPanel ? 'maximized' : ''}`}>
         
         {/* Drive Browser */}
         {maximizedPanel !== 'ia' && (
@@ -648,137 +876,505 @@ export default function InspectionPanel({ equipoId }) {
             {/* Scrollable content container */}
             <div style={{ overflowY: 'auto', flex: 1, paddingRight: '4px' }}>
 
-              {/* Breadcrumbs for Drive Browser */}
-          <div style={{
-            display: 'flex',
-            flexWrap: 'wrap',
-            alignItems: 'center',
-            gap: '4px',
-            fontSize: '0.75rem',
-            color: 'var(--text-secondary)',
-            marginBottom: '0.75rem',
-            backgroundColor: 'rgba(255,255,255,0.02)',
-            padding: '4px 8px',
-            borderRadius: '4px'
-          }}>
-            {folderHistory.map((folder, idx) => (
-              <span key={folder.id} style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-                {idx > 0 && <span>&gt;</span>}
-                <span style={{
-                  color: idx === folderHistory.length - 1 ? 'var(--accent-primary)' : 'var(--text-secondary)',
-                  fontWeight: idx === folderHistory.length - 1 ? '600' : 'normal'
-                }}>
-                  {folder.name}
-                </span>
-              </span>
-            ))}
-          </div>
-
-          {sugerencias.length > 0 && (
-            <div style={{ marginBottom: '1rem', padding: '0.8rem', backgroundColor: 'rgba(14, 165, 233, 0.1)', border: '1px solid rgba(14, 165, 233, 0.3)', borderRadius: '6px' }}>
-              <h5 style={{ margin: '0 0 0.4rem 0', color: 'var(--accent-primary)', fontSize: '0.85rem' }}>
-                🔍 Carpetas sugeridas para este equipo:
-              </h5>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem' }}>
-                {sugerencias.map((sug) => (
-                  <div 
-                    key={sug.id} 
-                    onClick={() => {
-                      setCurrentFolderId(sug.id);
-                      setFolderHistory([{ id: 'root', name: 'Root' }, { id: sug.id, name: sug.name }]);
-                      fetchContents(sug.id);
-                      setAutoDetected(sug);
-                    }}
-                    style={{ 
-                      fontSize: '0.8rem', 
-                      cursor: 'pointer', 
-                      padding: '0.3rem 0.5rem', 
-                      borderRadius: '4px',
-                      backgroundColor: autoDetected?.id === sug.id ? 'rgba(14, 165, 233, 0.2)' : 'rgba(255,255,255,0.03)',
-                      border: autoDetected?.id === sug.id ? '1px solid var(--accent-primary)' : '1px solid transparent',
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      transition: 'background 0.2s',
-                      color: 'white'
-                    }}
-                    onMouseEnter={(e) => e.currentTarget.style.backgroundColor = 'rgba(14, 165, 233, 0.15)'}
-                    onMouseLeave={(e) => e.currentTarget.style.backgroundColor = autoDetected?.id === sug.id ? 'rgba(14, 165, 233, 0.2)' : 'rgba(255,255,255,0.03)'}
-                  >
-                    <span>📁 {sug.name}</span>
-                    <span style={{ fontSize: '0.7rem', color: 'var(--text-secondary)' }}>
-                      {autoDetected?.id === sug.id ? 'Seleccionada' : 'Relevancia: Alta'}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {!autoDetected && (
-            <div style={{
-              marginBottom: '1rem',
-              padding: '0.8rem',
-              backgroundColor: 'rgba(234, 179, 8, 0.1)',
-              border: '1px solid rgba(234, 179, 8, 0.3)',
-              borderRadius: '6px',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '0.5rem'
-            }}>
-              <div style={{ fontSize: '0.8rem', color: 'var(--text-primary)', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                <span>⚠️</span>
-                <span>No se encontró una carpeta de Drive para este equipo.</span>
-              </div>
-              <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
-                Navegue en el explorador inferior al área correspondiente y presione el botón para crear la carpeta.
-              </div>
-              <button
-                type="button"
-                onClick={handleCrearCarpetaEquipo}
-                disabled={isCreatingFolder}
-                style={{
-                  alignSelf: 'flex-start',
-                  backgroundColor: 'var(--accent-primary)',
-                  color: 'white',
-                  border: 'none',
-                  borderRadius: '4px',
-                  padding: '4px 8px',
-                  fontSize: '0.75rem',
-                  cursor: 'pointer',
-                  fontWeight: '600'
-                }}
-              >
-                {isCreatingFolder ? 'Creando...' : `📁 Crear carpeta '${equipo?.nombre || 'equipo'}' en '${folderHistory[folderHistory.length - 1]?.name || 'Inicio PGP'}'`}
-              </button>
-            </div>
-          )}
-          
-          <ul style={{ listStyle: 'none', padding: 0, display: 'flex', flexDirection: 'column', gap: '0.3rem' }}>
-            {items.folders && Object.entries(items.folders).map(([name, id]) => (
-              <li 
-                key={id} 
-                onClick={() => navigateToFolder(id, name)} 
-                style={{ 
-                  padding: '0.8rem', 
-                  cursor: 'pointer', 
-                  borderBottom: '1px solid rgba(255,255,255,0.05)', 
-                  display: 'flex', 
-                  alignItems: 'center', 
-                  gap: '1rem',
+              {/* RUTA JERÁRQUICA CONCATENADA (BREADCRUMB MULTI-NIVEL) */}
+              {evidenciaData?.path_completo && (
+                <div style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '6px',
+                  padding: '6px 10px',
                   borderRadius: '6px',
-                  transition: 'background 0.2s'
-                }}
-                onMouseEnter={(e) => e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.03)'}
-                onMouseLeave={(e) => e.currentTarget.style.backgroundColor = 'transparent'}
-              >
-                <span style={{ fontSize: '1.4rem' }}>📁</span>
-                <span style={{ fontWeight: 500, fontSize: '0.9rem' }}>{name}</span>
-              </li>
-            ))}
-            {items.images && items.images.map((img) => (
+                  backgroundColor: 'rgba(2, 132, 199, 0.08)',
+                  border: '1px solid rgba(56, 189, 248, 0.25)',
+                  fontSize: '0.73rem',
+                  color: '#94a3b8',
+                  marginBottom: '0.65rem',
+                  overflowX: 'auto',
+                  whiteSpace: 'nowrap'
+                }}>
+                  <span style={{ color: '#38bdf8', fontWeight: 600 }}>📍 Ubicación:</span>
+                  <span style={{ color: '#f1f5f9', fontFamily: 'monospace' }}>
+                    {evidenciaData.path_completo}
+                  </span>
+                </div>
+              )}
+
+              {/* BARRA DE CHIPS DE ACCESO DIRECTO POR UT */}
+              <div style={{ 
+                display: 'flex', 
+                alignItems: 'center', 
+                gap: '6px', 
+                flexWrap: 'wrap', 
+                marginBottom: '0.85rem',
+                padding: '6px 8px',
+                borderRadius: '8px',
+                backgroundColor: 'rgba(255,255,255,0.02)',
+                border: '1px solid rgba(255,255,255,0.06)'
+              }}>
+                {/* 1. Fotos Campaña Activa */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveEvidenceChip('CAMPANIA');
+                    if (evidenciaData?.fotos_campania && evidenciaData.fotos_campania.length > 0) {
+                      setItems(prev => ({ ...prev, images: evidenciaData.fotos_campania }));
+                    }
+                  }}
+                  style={{
+                    padding: '5px 10px',
+                    borderRadius: '6px',
+                    fontSize: '0.78rem',
+                    fontWeight: '700',
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '5px',
+                    backgroundColor: activeEvidenceChip === 'CAMPANIA' ? '#0284c7' : 'rgba(255,255,255,0.04)',
+                    color: activeEvidenceChip === 'CAMPANIA' ? '#ffffff' : 'var(--text-secondary)',
+                    border: activeEvidenceChip === 'CAMPANIA' ? '1px solid #38bdf8' : '1px solid rgba(255,255,255,0.08)',
+                    transition: 'all 0.2s'
+                  }}
+                >
+                  <span>📸 Fotos {campaniaActiva}</span>
+                  <span style={{ 
+                    fontSize: '0.7rem', 
+                    padding: '1px 6px', 
+                    borderRadius: '10px', 
+                    backgroundColor: activeEvidenceChip === 'CAMPANIA' ? 'rgba(0,0,0,0.3)' : 'rgba(255,255,255,0.1)',
+                    color: activeEvidenceChip === 'CAMPANIA' ? '#e0f2fe' : 'inherit'
+                  }}>
+                    {evidenciaData?.resumen?.total_fotos_campania ?? (items.images?.length || 0)}
+                  </span>
+                </button>
+
+                {/* 2. Planos y Documentación Técnica */}
+                <button
+                  type="button"
+                  onClick={() => setActiveEvidenceChip('PLANOS')}
+                  style={{
+                    padding: '5px 10px',
+                    borderRadius: '6px',
+                    fontSize: '0.78rem',
+                    fontWeight: '700',
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '5px',
+                    backgroundColor: activeEvidenceChip === 'PLANOS' ? '#0891b2' : 'rgba(255,255,255,0.04)',
+                    color: activeEvidenceChip === 'PLANOS' ? '#ffffff' : 'var(--text-secondary)',
+                    border: activeEvidenceChip === 'PLANOS' ? '1px solid #22d3ee' : '1px solid rgba(255,255,255,0.08)',
+                    transition: 'all 0.2s'
+                  }}
+                >
+                  <span>📐 Planos & Doc. Técnica</span>
+                  <span style={{ 
+                    fontSize: '0.7rem', 
+                    padding: '1px 6px', 
+                    borderRadius: '10px', 
+                    backgroundColor: activeEvidenceChip === 'PLANOS' ? 'rgba(0,0,0,0.3)' : 'rgba(255,255,255,0.1)',
+                    color: activeEvidenceChip === 'PLANOS' ? '#cffafe' : 'inherit'
+                  }}>
+                    {evidenciaData?.resumen?.total_documentacion ?? 0}
+                  </span>
+                </button>
+
+                {/* 3. Histórico de Campañas Anteriores */}
+                <button
+                  type="button"
+                  onClick={() => setActiveEvidenceChip('HISTORICO')}
+                  style={{
+                    padding: '5px 10px',
+                    borderRadius: '6px',
+                    fontSize: '0.78rem',
+                    fontWeight: '700',
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '5px',
+                    backgroundColor: activeEvidenceChip === 'HISTORICO' ? '#7e22ce' : 'rgba(255,255,255,0.04)',
+                    color: activeEvidenceChip === 'HISTORICO' ? '#ffffff' : 'var(--text-secondary)',
+                    border: activeEvidenceChip === 'HISTORICO' ? '1px solid #c084fc' : '1px solid rgba(255,255,255,0.08)',
+                    transition: 'all 0.2s'
+                  }}
+                >
+                  <span>⏪ Histórico Referencia</span>
+                  <span style={{ 
+                    fontSize: '0.7rem', 
+                    padding: '1px 6px', 
+                    borderRadius: '10px', 
+                    backgroundColor: activeEvidenceChip === 'HISTORICO' ? 'rgba(0,0,0,0.3)' : 'rgba(255,255,255,0.1)',
+                    color: activeEvidenceChip === 'HISTORICO' ? '#f3e8ff' : 'inherit'
+                  }}>
+                    {evidenciaData?.resumen?.total_historicos ?? 0}
+                  </span>
+                </button>
+
+                {/* 4. Explorador Libre (Opcional) */}
+                <button
+                  type="button"
+                  onClick={() => setActiveEvidenceChip('EXPLORADOR')}
+                  style={{
+                    padding: '5px 9px',
+                    borderRadius: '6px',
+                    fontSize: '0.75rem',
+                    fontWeight: '600',
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '4px',
+                    backgroundColor: activeEvidenceChip === 'EXPLORADOR' ? 'rgba(255,255,255,0.15)' : 'transparent',
+                    color: activeEvidenceChip === 'EXPLORADOR' ? '#ffffff' : 'var(--text-secondary)',
+                    border: '1px solid rgba(255,255,255,0.08)'
+                  }}
+                  title="Ver árbol tradicional de carpetas"
+                >
+                  <span>📁 Explorador</span>
+                </button>
+
+                {/* 5. Refresco en tiempo real (Sellado del Algoritmo) */}
+                <button
+                  type="button"
+                  onClick={() => fetchEvidencia(equipoId, true)}
+                  disabled={isRefreshingEvidence}
+                  style={{
+                    padding: '5px 10px',
+                    borderRadius: '6px',
+                    fontSize: '0.75rem',
+                    fontWeight: '600',
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '4px',
+                    backgroundColor: 'rgba(255,255,255,0.04)',
+                    color: isRefreshingEvidence ? 'var(--accent-primary)' : 'var(--text-secondary)',
+                    border: '1px solid rgba(255,255,255,0.12)',
+                    marginLeft: 'auto'
+                  }}
+                  title="Detecta fotos o archivos recién subidos a Google Drive"
+                >
+                  <span>{isRefreshingEvidence ? '⏳' : '🔄'}</span>
+                  <span>{isRefreshingEvidence ? 'Actualizando...' : 'Actualizar'}</span>
+                </button>
+              </div>
+
+              {/* VISTA 1: PLANOS Y DOCUMENTACIÓN TÉCNICA */}
+              {activeEvidenceChip === 'PLANOS' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                  {evidenciaData?.documentacion_tecnica?.length > 0 ? (
+                    evidenciaData.documentacion_tecnica.map((doc) => (
+                      <div 
+                        key={doc.id} 
+                        style={{
+                          padding: '10px 12px',
+                          borderRadius: '8px',
+                          backgroundColor: 'rgba(255,255,255,0.03)',
+                          border: '1px solid rgba(255,255,255,0.08)',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: '12px',
+                          transition: 'background 0.2s'
+                        }}
+                        onMouseEnter={(e) => e.currentTarget.style.backgroundColor = 'rgba(56, 189, 248, 0.08)'}
+                        onMouseLeave={(e) => e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.03)'}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
+                          <span style={{ fontSize: '1.5rem' }}>{doc.es_plano ? '📐' : '📄'}</span>
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontSize: '0.85rem', fontWeight: 600, color: 'white', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                              {doc.name}
+                            </div>
+                            <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', marginTop: '2px' }}>
+                              {doc.es_plano ? 'Plano / Diagrama Isométrico' : 'Especificación Técnica'} · {(doc.size / 1024).toFixed(1)} KB
+                            </div>
+                          </div>
+                        </div>
+                        <a
+                          href={`https://drive.google.com/file/d/${doc.id}/view`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          style={{
+                            padding: '4px 10px',
+                            borderRadius: '5px',
+                            fontSize: '0.75rem',
+                            fontWeight: 600,
+                            backgroundColor: 'rgba(56, 189, 248, 0.15)',
+                            color: '#38bdf8',
+                            border: '1px solid rgba(56, 189, 248, 0.3)',
+                            textDecoration: 'none',
+                            whiteSpace: 'nowrap'
+                          }}
+                        >
+                          Abrir Plano ↗
+                        </a>
+                      </div>
+                    ))
+                  ) : (
+                    <div style={{ textAlign: 'center', padding: '2.5rem 1rem', color: 'var(--text-secondary)', fontSize: '0.85rem' }}>
+                      <span style={{ fontSize: '2rem', display: 'block', marginBottom: '8px' }}>📐</span>
+                      No se registran planos cargados en la carpeta técnica de esta UT.
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* VISTA 2: HISTÓRICO DE REFERENCIA */}
+              {activeEvidenceChip === 'HISTORICO' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                  {evidenciaData?.fotos_historico && Object.keys(evidenciaData.fotos_historico).length > 0 ? (
+                    Object.entries(evidenciaData.fotos_historico).map(([campaniaNombre, fotos]) => (
+                      <div key={campaniaNombre} style={{ borderBottom: '1px solid rgba(255,255,255,0.06)', paddingBottom: '12px' }}>
+                        <div style={{ fontSize: '0.82rem', fontWeight: 700, color: '#c084fc', marginBottom: '8px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                          <span>📅 {campaniaNombre}</span>
+                          <span style={{ fontSize: '0.72rem', opacity: 0.7 }}>({fotos.length} fotos)</span>
+                        </div>
+                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(110px, 1fr))', gap: '8px' }}>
+                          {fotos.map(f => (
+                            <div
+                              key={f.id}
+                              onClick={() => setPreviewImage(f)}
+                              style={{
+                                height: '95px',
+                                borderRadius: '6px',
+                                overflow: 'hidden',
+                                border: '1px solid rgba(255,255,255,0.1)',
+                                position: 'relative',
+                                cursor: 'pointer',
+                                backgroundColor: 'rgba(0,0,0,0.3)'
+                              }}
+                              title={f.name}
+                            >
+                              <img
+                                src={f.thumbnail || `${API_BASE_URL}/drive/imagen/${f.id}?token=${activeToken}&thumb=true`}
+                                alt={f.name}
+                                loading="lazy"
+                                style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+                              />
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    ))
+                  ) : (
+                    <div style={{ textAlign: 'center', padding: '2.5rem 1rem', color: 'var(--text-secondary)', fontSize: '0.85rem' }}>
+                      <span style={{ fontSize: '2rem', display: 'block', marginBottom: '8px' }}>⏪</span>
+                      No se registran fotos históricas de años anteriores para esta UT.
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* VISTA 3: EXPLORADOR TRADICIONAL DE CARPETAS */}
+              {activeEvidenceChip === 'EXPLORADOR' && (
+                <>
+                  <div style={{
+                    display: 'flex',
+                    flexWrap: 'wrap',
+                    alignItems: 'center',
+                    gap: '4px',
+                    fontSize: '0.75rem',
+                    color: 'var(--text-secondary)',
+                    marginBottom: '0.75rem',
+                    backgroundColor: 'rgba(255,255,255,0.02)',
+                    padding: '4px 8px',
+                    borderRadius: '4px'
+                  }}>
+                    {folderHistory.map((folder, idx) => (
+                      <span key={`${folder.id || 'folder'}-${idx}`} style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                        {idx > 0 && <span>&gt;</span>}
+                        <span style={{
+                          color: idx === folderHistory.length - 1 ? 'var(--accent-primary)' : 'var(--text-secondary)',
+                          fontWeight: idx === folderHistory.length - 1 ? '600' : 'normal'
+                        }}>
+                          {folder.name}
+                        </span>
+                      </span>
+                    ))}
+                  </div>
+
+                  {sugerencias.length > 0 && (
+                    <div style={{ marginBottom: '1rem', padding: '0.8rem', backgroundColor: 'rgba(14, 165, 233, 0.1)', border: '1px solid rgba(14, 165, 233, 0.3)', borderRadius: '6px' }}>
+                      <h5 style={{ margin: '0 0 0.4rem 0', color: 'var(--accent-primary)', fontSize: '0.85rem' }}>
+                        🔍 Carpetas sugeridas para este equipo:
+                      </h5>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem' }}>
+                        {sugerencias.map((sug, sIdx) => (
+                          <div 
+                            key={`${sug.id || 'sug'}-${sIdx}`} 
+                            onClick={() => {
+                              setCurrentFolderId(sug.id);
+                              setFolderHistory([{ id: 'root', name: 'Root' }, { id: sug.id, name: sug.name }]);
+                              fetchContents(sug.id);
+                              setAutoDetected(sug);
+                            }}
+                            style={{ 
+                              fontSize: '0.8rem', 
+                              cursor: 'pointer', 
+                              padding: '0.3rem 0.5rem', 
+                              borderRadius: '4px',
+                              backgroundColor: autoDetected?.id === sug.id ? 'rgba(14, 165, 233, 0.2)' : 'rgba(255,255,255,0.03)',
+                              border: autoDetected?.id === sug.id ? '1px solid var(--accent-primary)' : '1px solid transparent',
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              alignItems: 'center',
+                              color: 'white'
+                            }}
+                          >
+                            <span>📁 {sug.name}</span>
+                            <span style={{ fontSize: '0.7rem', color: 'var(--text-secondary)' }}>
+                              {autoDetected?.id === sug.id ? 'Seleccionada' : 'Relevancia: Alta'}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <ul style={{ listStyle: 'none', padding: 0, display: 'flex', flexDirection: 'column', gap: '0.3rem', marginBottom: '1rem' }}>
+                    {items.folders && Object.entries(items.folders).map(([name, id], fIdx) => (
+                      <li 
+                        key={`${id}-${name}-${fIdx}`} 
+                        onClick={() => navigateToFolder(id, name)} 
+                        style={{ 
+                          padding: '0.6rem 0.8rem', 
+                          cursor: 'pointer', 
+                          borderBottom: '1px solid rgba(255,255,255,0.05)', 
+                          display: 'flex', 
+                          alignItems: 'center', 
+                          gap: '0.8rem',
+                          borderRadius: '6px'
+                        }}
+                      >
+                        <span style={{ fontSize: '1.2rem' }}>📁</span>
+                        <span style={{ fontWeight: 500, fontSize: '0.85rem' }}>{name}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </>
+              )}
+
+              {/* VISTA 4: FOTOS DE CAMPAÑA (POR DEFECTO) */}
+              {(activeEvidenceChip === 'CAMPANIA' || activeEvidenceChip === 'EXPLORADOR') && (
+                <>
+                  {/* SUB-SECCIONES DETECTADAS EN CAMPAÑA (Ej: Succión 431-433 / Impulsión 431-433) */}
+                  {activeEvidenceChip === 'CAMPANIA' && evidenciaData?.secciones_campania?.length > 1 && (
+                    <div style={{
+                      display: 'flex',
+                      gap: '5px',
+                      alignItems: 'center',
+                      flexWrap: 'wrap',
+                      padding: '6px 8px',
+                      backgroundColor: 'rgba(15, 23, 42, 0.6)',
+                      borderRadius: '6px',
+                      border: '1px solid rgba(255, 255, 255, 0.06)',
+                      marginBottom: '1rem'
+                    }}>
+                      <span style={{ fontSize: '0.7rem', color: '#94a3b8', fontWeight: 600 }}>Sub-sección:</span>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedSubSeccion('todas')}
+                        style={{
+                          padding: '3px 8px',
+                          borderRadius: '4px',
+                          fontSize: '0.7rem',
+                          fontWeight: selectedSubSeccion === 'todas' ? 700 : 500,
+                          cursor: 'pointer',
+                          backgroundColor: selectedSubSeccion === 'todas' ? '#334155' : 'transparent',
+                          color: selectedSubSeccion === 'todas' ? '#ffffff' : '#94a3b8',
+                          border: selectedSubSeccion === 'todas' ? '1px solid #64748b' : '1px solid transparent'
+                        }}
+                      >
+                        Ver Todas ({evidenciaData.fotos_campania?.length || 0})
+                      </button>
+                      {evidenciaData.secciones_campania.map(sec => {
+                        const isRec = sec.nombre === evidenciaData.seccion_recomendada;
+                        const isActive = selectedSubSeccion === sec.nombre;
+                        return (
+                          <button
+                            key={sec.id}
+                            type="button"
+                            onClick={() => setSelectedSubSeccion(sec.nombre)}
+                            style={{
+                              padding: '3px 8px',
+                              borderRadius: '4px',
+                              fontSize: '0.7rem',
+                              fontWeight: isActive ? 700 : 500,
+                              cursor: 'pointer',
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: '4px',
+                              backgroundColor: isActive 
+                                ? '#059669' 
+                                : isRec 
+                                ? 'rgba(5, 150, 105, 0.15)' 
+                                : 'transparent',
+                              color: isActive 
+                                ? '#ffffff' 
+                                : isRec 
+                                ? '#6ee7b7' 
+                                : '#94a3b8',
+                              border: isActive 
+                                ? '1px solid #34d399' 
+                                : isRec 
+                                ? '1px solid rgba(16, 185, 129, 0.4)' 
+                                : '1px solid transparent'
+                            }}
+                          >
+                            <span>{sec.nombre}</span>
+                            <span style={{ 
+                              fontSize: '0.65rem', 
+                              padding: '1px 4px', 
+                              borderRadius: '3px', 
+                              backgroundColor: 'rgba(0,0,0,0.3)',
+                              color: isActive ? '#d1fae5' : '#cbd5e1'
+                            }}>
+                              {sec.count}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {activeEvidenceChip === 'CAMPANIA' && fotosCampaniaFiltradas.length === 0 && (
+                    <div style={{
+                      padding: '1.5rem',
+                      borderRadius: '8px',
+                      backgroundColor: 'rgba(14, 165, 233, 0.05)',
+                      border: '1px dashed rgba(14, 165, 233, 0.25)',
+                      textAlign: 'center',
+                      color: 'var(--text-secondary)',
+                      fontSize: '0.82rem',
+                      marginBottom: '1rem'
+                    }}>
+                      <span style={{ fontSize: '1.8rem', display: 'block', marginBottom: '6px' }}>📷</span>
+                      <span>Aún no hay fotos registradas en <strong>{campaniaActiva}</strong> para esta UT.</span>
+                      <div style={{ marginTop: '8px' }}>
+                        <button
+                          type="button"
+                          onClick={() => cameraInputRef.current?.click()}
+                          style={{
+                            padding: '4px 10px',
+                            fontSize: '0.78rem',
+                            fontWeight: 600,
+                            borderRadius: '6px',
+                            backgroundColor: 'var(--accent-primary)',
+                            color: '#000',
+                            border: 'none',
+                            cursor: 'pointer'
+                          }}
+                        >
+                          Tomar o subir foto ahora
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  <ul style={{ listStyle: 'none', padding: 0, display: 'flex', flexDirection: 'column', gap: '0.3rem' }}>
+                    {(activeEvidenceChip === 'CAMPANIA' ? fotosCampaniaFiltradas : (items.images || [])).map((img, imgIdx) => (
+
               <li 
-                key={img.id} 
+                key={`${img.id}-${imgIdx}`} 
                 style={{ 
                   padding: '0.8rem', 
                   borderBottom: '1px solid rgba(255,255,255,0.05)', 
@@ -823,12 +1419,18 @@ export default function InspectionPanel({ equipoId }) {
                   {activeToken ? (
                     <img 
                       key={`${img.id}-${activeToken}`}
-                      src={`${API_BASE_URL}/drive/imagen/${img.id}?token=${activeToken}`} 
+                      src={img.thumbnail || `${API_BASE_URL}/drive/imagen/${img.id}?token=${activeToken}&thumb=true`} 
                       alt={img.name}
                       loading="lazy"
+                      referrerPolicy="no-referrer"
                       style={{ width: '100%', height: '100%', objectFit: 'cover', transition: 'transform 0.2s' }}
                       onError={(e) => {
-                        e.currentTarget.style.opacity = '0';
+                        const fallbackUrl = `${API_BASE_URL}/drive/imagen/${img.id}?token=${activeToken}`;
+                        if (e.currentTarget.src !== fallbackUrl) {
+                          e.currentTarget.src = fallbackUrl;
+                        } else {
+                          e.currentTarget.style.opacity = '0.5';
+                        }
                       }}
                       onLoad={(e) => {
                         e.currentTarget.style.opacity = '1';
@@ -966,6 +1568,8 @@ export default function InspectionPanel({ equipoId }) {
               </li>
             ))}
           </ul>
+                </>
+              )}
             </div>
           </div>
         )}
@@ -1018,6 +1622,30 @@ export default function InspectionPanel({ equipoId }) {
               
               {!analisis ? (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', flex: 1, justifyContent: 'flex-start' }}>
+
+              {inspeccion2026 && !mostrarNuevaRevision && (
+                <div style={{ padding: '1rem', backgroundColor: 'rgba(245, 158, 11, 0.08)', border: '1px solid rgba(245, 158, 11, 0.35)', borderRadius: '8px', display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
+                  <strong style={{ color: '#fbbf24' }}>{inspeccionCampaniaPendiente ? `${campaniaActiva}: inspección pendiente` : `Ya existe una revisión ${campaniaActiva}`}</strong>
+                  {inspeccionCampaniaPendiente ? (
+                    <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>Este registro aún no tiene una evaluación técnica validada. El texto que contiene no se mostrará ni cargará como diagnóstico actual mientras siga pendiente.</div>
+                  ) : (
+                    <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
+                      <div><strong>Estado:</strong> {renderVal(inspeccion2026.estado) || 'Sin estado'}</div>
+                      <div><strong>Diagnóstico:</strong> {renderVal(inspeccion2026.diagnostico) || 'Sin diagnóstico'}</div>
+                      <div><strong>Recomendaciones:</strong> {renderVal(inspeccion2026.recomendaciones) || 'Sin recomendaciones'}</div>
+                    </div>
+                  )}
+                  <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>{inspeccionCampaniaPendiente ? 'Inicia la inspección con evidencia actual para completar este equipo.' : 'Puedes cargar esta revisión para continuarla o iniciar un nuevo análisis con las fotos y datos actuales. Guardar una propuesta nueva actualizará este registro.'}</div>
+                  <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                    {!inspeccionCampaniaPendiente && <button type="button" className="btn btn-secondary" onClick={() => { setAnalisis(inspeccion2026); setInspeccionId(inspeccion2026.id || null); setSelectedImages(inspeccion2026.image_drive_ids || []); }}>Cargar revisión guardada</button>}
+                    <button type="button" className="btn btn-primary" onClick={async () => {
+                      setMostrarNuevaRevision(true);
+                      const evidenciaActual = await fetchEvidencia(equipoId, true, campaniaActiva);
+                      setSelectedImages((evidenciaActual?.fotos_campania || []).map(foto => foto.id));
+                    }}>Nueva revisión con datos actuales</button>
+                  </div>
+                </div>
+              )}
               
               {/* Box de Historial PGP 2024 previo al análisis */}
               {historial2024 ? (
@@ -1079,7 +1707,7 @@ export default function InspectionPanel({ equipoId }) {
               )}
 
               <p style={{ color: 'var(--text-muted)', margin: '0.5rem 0 0 0', textAlign: 'center', fontSize: '0.85rem' }}>
-                Selecciona imágenes del Drive y presiona el botón.
+                {inspeccionCampaniaPendiente ? `La inspección ${campaniaActiva} está pendiente. Selecciona las fotos actuales y analiza con IA.` : 'Selecciona imágenes del Drive y presiona el botón.'}
               </p>
               
               <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem', textAlign: 'left' }}>
@@ -1128,7 +1756,7 @@ export default function InspectionPanel({ equipoId }) {
                       Generando análisis con IA...
                     </p>
                     <p style={{ color: 'var(--text-secondary)', fontSize: '0.8rem', margin: 0 }}>
-                      Evaluando imágenes y consolidando recomendaciones para PGP 2027
+                      Evaluando imágenes y consolidando recomendaciones para {campaniaActiva}
                     </p>
                   </div>
                   <div className="loading-bar-wrapper">
@@ -1138,10 +1766,11 @@ export default function InspectionPanel({ equipoId }) {
               ) : (
                 <button 
                   onClick={handleAnalizar} 
+                  disabled={Boolean(inspeccion2026 && !inspeccionCampaniaPendiente && !mostrarNuevaRevision)}
                   className="btn btn-primary" 
                   style={{ width: '100%', marginTop: '0.5rem' }}
                 >
-                  Iniciar Análisis IA
+                  {inspeccion2026 && !inspeccionCampaniaPendiente && !mostrarNuevaRevision ? `Elige cómo continuar con ${campaniaActiva}` : 'Iniciar Análisis IA'}
                 </button>
               )}
             </div>
@@ -1157,7 +1786,7 @@ export default function InspectionPanel({ equipoId }) {
 
               <div style={{ padding: '0.8rem', backgroundColor: 'rgba(0, 200, 215, 0.05)', border: '1px solid var(--accent-primary)', borderRadius: '6px', display: 'flex', flexDirection: 'column', gap: '0.8rem' }}>
                 <h5 style={{ margin: 0, color: 'var(--accent-primary)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span>Propuesta Gemini (2026)</span>
+                  <span>Propuesta Gemini ({campaniaActiva})</span>
                   <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', fontWeight: 'normal' }}>Editable antes de guardar</span>
                 </h5>
                 
@@ -1257,7 +1886,7 @@ export default function InspectionPanel({ equipoId }) {
 
                 <div>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <label style={{ fontSize: '0.8rem', fontWeight: 'bold', color: 'var(--text-secondary)' }}>Recomendaciones (2027):</label>
+                    <label style={{ fontSize: '0.8rem', fontWeight: 'bold', color: 'var(--text-secondary)' }}>Recomendaciones ({campaniaActiva}):</label>
                     <VoiceDictationButton
                       onTranscript={(txt) => setEditedRecomendaciones(txt)}
                       initialValue={editedRecomendaciones}
@@ -1395,7 +2024,7 @@ export default function InspectionPanel({ equipoId }) {
       {previewImage && (
         <ImageViewerModal
           image={previewImage}
-          images={items.images || []}
+          images={activeEvidenceChip === 'CAMPANIA' && fotosCampaniaFiltradas.length > 0 ? fotosCampaniaFiltradas : (items.images || [])}
           token={token}
           onClose={() => setPreviewImage(null)}
           isSelected={selectedImages.includes(previewImage.id)}

@@ -29,7 +29,7 @@ if os.getenv("DISABLE_SSL_VERIFY", "").lower() in ("1", "true", "yes"):
     except ImportError:
         pass
 
-from app.routers import auth, equipos, drive, ia, reports, dashboard_pg, libro_completo, jerarquia, libro, libros, anotaciones, settings as settings_router, campanias, audit, itinerarios, inspecciones
+from app.routers import auth, equipos, drive, ia, reports, dashboard_pg, libro_completo, jerarquia, libro, libros, anotaciones, settings as settings_router, campanias, audit, itinerarios, inspecciones, drive_vinculos
 from app.services.db_service import get_db_connection
 from app.core.security import hash_password, verify_access_token
 
@@ -42,13 +42,32 @@ app = FastAPI(
 from app.core.auth_middleware import AuthMiddleware
 app.add_middleware(AuthMiddleware)
 
-# Configurar CORS para permitir localhost y cualquier IP de red local (ej. celulares 192.168.x.x)
+@app.middleware("http")
+async def security_headers_middleware(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    if request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https":
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    return response
+
+# Configurar CORS para permitir localhost, IPs locales y dominios de Vercel
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[
+        "http://localhost:3000",
+        "http://localhost:8000",
+        "http://127.0.0.1:3000",
+        "http://127.0.0.1:8000",
+        "https://agente-inspeccion.vercel.app",
+        "https://agente-inspector.vercel.app",
+    ],
+    allow_origin_regex=r"https://.*\.vercel\.app",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["*"],
 )
 
 from app.core.config import settings
@@ -61,6 +80,8 @@ async def startup_event():
         if settings.IS_POSTGRES:
             logger.info("Modo Neon PostgreSQL detectado. Inicializando pool de conexiones...")
             init_pg_pool()
+            from app.core.db import init_pg_schema
+            init_pg_schema()
             logger.info("Conexión con Neon PostgreSQL establecida exitosamente.")
         else:
             init_db()
@@ -82,6 +103,7 @@ async def shutdown_event():
 # Incluir routers
 app.include_router(auth.router)
 app.include_router(equipos.router)
+app.include_router(drive_vinculos.router)
 app.include_router(drive.router)
 app.include_router(ia.router)
 app.include_router(reports.router)

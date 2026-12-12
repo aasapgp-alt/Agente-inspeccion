@@ -108,7 +108,7 @@ Las relaciones no encontradas en el cruce automático quedan marcadas con **`?`*
 | `290` | `188` | Cañerías de Alimentación y Retorno Reactores de Clorato (KYNAR/FRP) | MIXTO. ACR/ PFA. KYNAR / FRP y FRP/CPVC | `53- Líneas aliment. y retorno licor de clorato Kynar- FRP` | `1OACKKHdrHyjigjdfJ_iq6qcWuj3YTZYB` | ✅ Vinculado |
 | `291` | `189` | Cañería de salida Scrubber Hidrógeno hacia Pote de Sello | FRP | `44-Cañerías asociadas Saltcake Slurry 621-083 Salida de gases.` | `1PikOdBoaWJHCZTSMR2g-206Fr_RsTfi0` | ✅ Vinculado |
 | `292` | `190` | Cañería de salida gases Pote de Sello hidrógeno 611-857 hacia chimenea impulsión V611-503 | FRP | `55- Línea salida gases pote de sello hidrogeno hacia chimenea V611-503` | `1O6_WcD7--8PsoWkDlvB71c57GOcyc1_y` | ✅ Vinculado |
-| `293` | `191` | Línea de venteo V611-503 | PVC/FRP | `55- Línea salida gases pote de sello hidrogeno hacia chimenea V611-503` | `1O6_WcD7--8PsoWkDlvB71c57GOcyc1_y` | ✅ Vinculado |
+| `293` | `191` | Línea de venteo V611-503 | PVC/FRP | `56- Línea de venteo V 611-503` | `1Ohw7mHy3kC_0hT0xb8FCsPhK2H9udQv9` | ✅ Vinculado |
 | `294` | `192` | Pote de Sello hidrógeno | PVC/FRP | `57- Pote se sello hidrogeno` | `1OalJul-Pzi3LgYw2dxZvXdFr9q5itYe-` | ✅ Vinculado |
 | `295` | `193` | Pta. Ionizadora. Incluyen el manifold y las asociadas a este. | MIXTA PP/PVC - FRP/PVC | `58- Planta ionizadora. Incluye manifold y las lineas asociadas a este` | `1OTU-t7d8gckNmBOuSFqE79Or73DgYdix` | ✅ Vinculado |
 | `296` | `194` | Impulsión Bba 611-472 a Tk 804 | FRP | `59- Línea impulsión Bba. 611-472 a TK 804` | `1PAQsf2wH2T4AcVWbcmS-qMUY5GN8o4qS` | ✅ Vinculado |
@@ -153,19 +153,19 @@ Las relaciones no encontradas en el cruce automático quedan marcadas con **`?`*
 |---|---|---|---|---|---|---|
 | `163` | `61` | STD PIPE 421-070 | FRP | `01- Stand pipe 421-070 y lineas asociadas` | `1BLoFwGU-NgHAvFEl8JiGOUbHDnce1IuI` | ✅ Vinculado |
 | `164` | `62` | LÍNEAS ASOCIADAS STD PIPE 421-070 | FRP | `01- Stand pipe 421-070 y lineas asociadas` | `1BLoFwGU-NgHAvFEl8JiGOUbHDnce1IuI` | ✅ Vinculado |
-| `165` | `63` | SUCCIÓN BOMBA 431-403 | MIXTA ACRBA/FRP | `2A - Líneas asociadas a bomba 431-403` | `1dOUlUpMxlJG2fZqHdlzLVcu8vQBhyvCF` | ✅ Vinculado |
-| `166` | `64` | IMPULSIÓN BOMBA 431- 403 | MIXTA ACR/FRP | `2A - Líneas asociadas a bomba 431-403` | `1dOUlUpMxlJG2fZqHdlzLVcu8vQBhyvCF` | ✅ Vinculado |
+| `165` | `63` | SUCCIÓN BOMBA 431-403 | MIXTA ACRBA/FRP | `02- 431-403` | `1BJLDvHhJBIEMgWEkToADe9MUZ-50-s7p` | ✅ Vinculado |
+| `166` | `64` | IMPULSIÓN BOMBA 431- 403 | MIXTA ACR/FRP | `02- 431-403` | `1BJLDvHhJBIEMgWEkToADe9MUZ-50-s7p` | ✅ Vinculado |
 | `167` | `65` | LÍNEAS ASOCIADAS BOMBA 431-403 | FRP | `2A - Líneas asociadas a bomba 431-403` | `1dOUlUpMxlJG2fZqHdlzLVcu8vQBhyvCF` | ✅ Vinculado |
-| `168` | `66` | IMPULSIÓN BOMBA 431- 402 | MIXTA FRP/ACR | `2A - Líneas asociadas a bomba 431-403` | `1dOUlUpMxlJG2fZqHdlzLVcu8vQBhyvCF` | ✅ Vinculado |
-| `169` | `67` | SUCCIÓN BOMBA 431- 402 | ACR | `2A - Líneas asociadas a bomba 431-403` | `1dOUlUpMxlJG2fZqHdlzLVcu8vQBhyvCF` | ✅ Vinculado |
+| `168` | `66` | IMPULSIÓN BOMBA 431- 402 | MIXTA FRP/ACR | `03- 431-402` | `1BZiZ0Z3I9zb1n8o5b5l5bECAC-XbXsun` | ✅ Vinculado |
+| `169` | `67` | SUCCIÓN BOMBA 431- 402 | ACR | `03- 431-402` | `1BZiZ0Z3I9zb1n8o5b5l5bECAC-XbXsun` | ✅ Vinculado |
 | `170` | `68` | IMPULSIÓN BOMBA 431- 401 | ACR/INOX. | `04- 431-401` | `1BxezrkpYAMLEbKqG_HLeWuN5UdRFRwIA` | ✅ Vinculado |
 | `171` | `69` | SUCCIÓN BOMBA 431-401 (SILO 431-859) | INOX./PRFV | `04- 431-401` | `1BxezrkpYAMLEbKqG_HLeWuN5UdRFRwIA` | ✅ Vinculado |
 | `172` | `70` | CAÑERIAS DILUCIÓN EN SUCCIÓN DE BOMBA 431- 401 | ACR | `04- 431-401` | `1BxezrkpYAMLEbKqG_HLeWuN5UdRFRwIA` | ✅ Vinculado |
 | `173` | `71` | CUADRO COLECTOR , DILUCIÓN FONDO SILO 421-859 | ACR | `04 B- Cuadro Colector Silo 421-859` | `1dKTUqP_JkvXDACac3px3CN22J0FRrfI5` | ✅ Vinculado |
 | `174` | `72` | IMPULSIÓN BOMBA 431- 400 | ACR/FRP | `05- 431-400` | `1BsZEHOe5wJidFtvusAqDFy2hFTNS9h53` | ✅ Vinculado |
 | `175` | `73` | SUCCIÓN BOMBA 431-400 | ACR | `05- 431-400` | `1BsZEHOe5wJidFtvusAqDFy2hFTNS9h53` | ✅ Vinculado |
-| `176` | `74` | IMPULSIÓN BOMBA 431- 433 | ACR | `6A- Línea  asociada 431-433 alimentación agua acida a regaderas -FIltrado de las piletas` | `1PEMbK_YSBWnR16TcAfBfWJzy_VzT09g-` | ✅ Vinculado |
-| `177` | `75` | SUCCIÓN BOMBA 431-433 | ACR | `6A- Línea  asociada 431-433 alimentación agua acida a regaderas -FIltrado de las piletas` | `1PEMbK_YSBWnR16TcAfBfWJzy_VzT09g-` | ✅ Vinculado |
+| `176` | `74` | IMPULSIÓN BOMBA 431- 433 | ACR | `06-431-433` | `1Bkq6N5R7-kaS7USN1mnPfWRN5bliVVUe` | ✅ Vinculado |
+| `177` | `75` | SUCCIÓN BOMBA 431-433 | ACR | `06-431-433` | `1Bkq6N5R7-kaS7USN1mnPfWRN5bliVVUe` | ✅ Vinculado |
 | `178` | `76` | Línea asociada 431-433 alimentación agua acida a regaderas -FIltrado de las piletas D2 = 431-809 - filtros431-023 y 018 | ACR | `6A- Línea  asociada 431-433 alimentación agua acida a regaderas -FIltrado de las piletas` | `1PEMbK_YSBWnR16TcAfBfWJzy_VzT09g-` | ✅ Vinculado |
 | `179` | `77` | REBALSES PILETAS BLANQUEO 431-807 – ETAPA D1 | ACR | `6A- Línea  asociada 431-433 alimentación agua acida a regaderas -FIltrado de las piletas` | `1PEMbK_YSBWnR16TcAfBfWJzy_VzT09g-` | ✅ Vinculado |
 | `180` | `78` | CAÑERÍA CLO2. ALIMENTACIÓN MIXER (ALCANZA DESDE Te REDUCCIÓN 6x4" HASTA INGRESO A RESPECTIVOS MIXER 431-021/431-027/ 431-004.) | MIXTA ACR/FRP | `12- Mixer 431-004` | `1CFjer-LXxQD5eAcnnpd2VEOM-l4SEUa6` | ✅ Vinculado |

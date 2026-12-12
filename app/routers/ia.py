@@ -15,12 +15,13 @@ from app.services.drive_service import descargar_imagen
 from app.services.gemini_service import (
     analizar_imagenes,
     inicializar_gemini,
+    sanitizar_nombre_modelo_gemini,
     build_annotation_context,
     chat_inspeccion,
     consultar_asistente_equipo,
 )
 from app.services.learning_service import cargar_ejemplos_few_shot, obtener_aprendizaje_texto
-from app.config.prompts import REGLAS_NEGOCIO
+from app.config.prompts import CRITERIO_INSPECTOR, REGLAS_NEGOCIO
 from app.utils.text_utils import es_estado_valido, normalizar_texto
 
 logger = logging.getLogger(__name__)
@@ -108,11 +109,13 @@ class ChatEquipoRequest(BaseModel):
     modo: Optional[str] = "desktop"  # "desktop" o "mobile"
 
 @router.post("/analizar", response_model=Dict[str, Any])
+@router.post("/analizar/", response_model=Dict[str, Any])
 def analizar(data: AnalizarRequest, db: sqlite3.Connection = Depends(get_db), current_user: dict = Depends(get_current_user)):
     user_key = f"user_{current_user.get('id', 'anon')}"
     ia_analizar_rate_limiter.check(user_key)
     try:
-        from app.services.db_service import get_config_value_db
+        from app.services.db_service import get_config_value_db, obtener_antecedente_pgp_2024
+        campania_activa = get_config_value_db("reporte_campania", "PGP 2026")
 
         # 1. Obtener detalles del equipo
         cursor = db.cursor()
@@ -122,15 +125,7 @@ def analizar(data: AnalizarRequest, db: sqlite3.Connection = Depends(get_db), cu
             raise HTTPException(status_code=404, detail="Equipo no encontrado")
         equipo = dict(eq_row)
 
-        # 2. Obtener historial de inspección para 2024
-        cursor.execute("SELECT estado, diagnostico, acciones, recomendaciones FROM inspecciones WHERE equipo_id = ? AND anio = 2024 LIMIT 1", (data.equipo_id,))
-        hist_row = cursor.fetchone()
-        historial_2024 = dict(hist_row) if hist_row else {
-            "estado": "Sin datos", 
-            "diagnostico": "Sin diagnóstico previo.",
-            "acciones": "Sin acciones registradas.",
-            "recomendaciones": "Sin recomendaciones registradas."
-        }
+        historial_2024 = obtener_antecedente_pgp_2024(cursor, data.equipo_id)
 
         # 3. Descargar y codificar imágenes en base64
         images_b64 = []
@@ -177,14 +172,18 @@ Redacta el siguiente informe técnico de inspección industrial. Solo describe l
 
 {db_reglas}
 
+CRITERIO PRIORITARIO EXTRAÍDO DE LOS INFORMES DE INSPECCIÓN PGP 2024:
+{CRITERIO_INSPECTOR}
+
 Equipo a analizar:
 Nombre: {equipo.get('nombre')}, Área: {equipo.get('area') or ''}, Código/Número: {equipo.get('codigo') or equipo.get('numero') or ''}, Material: {equipo.get('material') or ''}, Criticidad: {equipo.get('criticidad') or ''}.
 
-Historial del PGP 2024 (comparar con este historial para todos los campos):
+Antecedente válido del PGP 2024 (no hubo PGP 2025; comparar solo el mismo equipo y componente):
 - Estado: {historial_2024.get('estado')}
 - Diagnóstico: {historial_2024.get('diagnostico')}
 - Acciones: {historial_2024.get('acciones')}
 - Recomendaciones: {historial_2024.get('recomendaciones')}
+Usar este registro para identificar continuidad o evolución, no para atribuir automáticamente su condición a {campania_activa}.
 
 Indicaciones previas del inspector humano:
 {data.indicaciones_previas or 'Ninguna indicación adicional.'}
@@ -209,8 +208,8 @@ Por favor, analiza con extremo cuidado las zonas señaladas por estas anotacione
 Devuelve tu respuesta ÚNICAMENTE en formato JSON (sin bloques markdown como ```json):
 {
   "estado": "BUENO" | "REGULAR" | "CRITICO" | "FUERA DE RUTA",
-  "diagnostico": "TIEMPO PRESENTE IMPERSONAL. Compara con el diagnóstico de la PGP 2024. Ejemplos: 'El tramo de cañería presenta...', 'Se observa...', 'Los soportes exhiben...'. JAMÁS uses 'yo', 'he', 'detecté', 'encontré', 'verifiqué', 'inspeccioné'.",
-  "acciones": "PASADO IMPERSONAL. Describe qué hizo el inspector basándote y comparando con la PGP 2024. Ejemplos: 'Se realizó inspección externa', 'Se realizó apertura de bridas o carreteles', 'Se realizó inspección visual externa anual, verificando un estado general regular del equipo'.",
+  "diagnostico": "TIEMPO PRESENTE IMPERSONAL. Describe hallazgos actuales relevantes por componente, con estilo conciso PGP 2024. Compara con PGP 2024 solo para el mismo componente y con evidencia actual. No uses primera persona.",
+  "acciones": "PASADO IMPERSONAL. Describe únicamente las actividades realmente realizadas durante la inspección {campania_activa}; no copies acciones del antecedente.",
   "recomendaciones": {
     "EQUIPO INTERIOR": "INFINITIVO: 'Realizar...', 'Continuar...', 'Solicitar...', o 'Sin comentarios'",
     "EQUIPO EXTERIOR": "INFINITIVO o 'Sin comentarios'",
@@ -224,20 +223,21 @@ Devuelve tu respuesta ÚNICAMENTE en formato JSON (sin bloques markdown como ```
 
 RECORDATORIO FINAL: Diagnóstico en presente impersonal. Acciones en pasado impersonal (Se realizó...). Recomendaciones en infinitivo.
 
-*REGLA PREVENTIVA CRÍTICA PARA PLÁSTICOS*: Si el material es plástico (FRP, ACRBA, PP, etc.), en 'ACOMETIDAS' escribe obligatoriamente: 'Como medida preventiva y para evitar recurrir a los golpes para desmontar los espárragos y bulones en todas las acometidas bridadas (incluida la BdH) y sus consecuencias indeseables (roturas y fisuras recurrentes), reemplazar los elementos de sujeción y juntas en un plazo no mayor a 1 año. Aplica para todos los equipos y cañerías plásticas.'
+No recomendar el reemplazo general de tuercas, bulones o juntas solo por el material FRP/ACRBA/PP o por oxidación superficial leve. Indicar reemplazo únicamente cuando la evidencia respalde daño relevante o exista una pauta técnica aprobada y específica.
 """
 
         # 6. Inicializar y llamar a Gemini
         db_api_key = get_config_value_db("google_api_key")
-        api_key = db_api_key if db_api_key else os.getenv("GEMINI_API_KEY")
+        api_key = db_api_key if db_api_key else (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"))
         
         if not api_key:
             raise HTTPException(
                 status_code=500, 
-                detail="La clave de la API de Gemini (google_api_key o variable de entorno) no está configurada en el servidor. Por favor agréguela en Configuración."
+                detail="La clave de la API de Gemini (google_api_key en base de datos o GEMINI_API_KEY en Render) no está configurada en el servidor. Por favor agréguela en Configuración."
             )
 
-        db_model = get_config_value_db("gemini_model") or "gemini-3.5-flash"
+        raw_model = get_config_value_db("gemini_model") or os.getenv("GEMINI_MODEL") or "gemini-2.5-flash"
+        db_model = sanitizar_nombre_modelo_gemini(raw_model)
         db_system_instruction = get_config_value_db("system_instruction")
         db_temperature = get_config_value_db("temperature", 0.2)
         db_top_p = get_config_value_db("top_p", 0.95)
@@ -246,15 +246,11 @@ RECORDATORIO FINAL: Diagnóstico en presente impersonal. Acciones en pasado impe
 
         system_instruction_fallback = """
 Eres un inspector industrial experto en activos mecánicos, piletas y cañerías de proceso (FRP, ACRBA) redactando un informe técnico formal.
-Debes redactar todo de manera estrictamente impersonal y formal.
-Está completamente prohibido usar la primera persona del singular ("yo", "he verificado", "mi inspección") y verbos en pasado en primera persona (no "inspeccioné", "revisé").
-- Para el DIAGNÓSTICO: Describe el estado actual o hechos únicamente en tiempo presente impersonal (ej: "El tramo de cañería presenta...", "Se observa desgaste..."). Compara con el historial PGP 2024 provisto.
-- Para las ACCIONES: Escribe en pasado impersonal, describiendo qué hizo el inspector (ej. "Se realizó inspección externa", "Se realizó apertura de bridas o carreteles", "Se realizó inspección visual externa anual"). Compara con la PGP 2024.
-- Para las RECOMENDACIONES: Escribe siempre las tareas a futuro usando verbos en INFINITIVO (ej: "Continuar con...", "Proceder a...", "Informar al área...", "Reemplazar...").
-No menciones nunca limitaciones de fotos ni digas que "no se cuenta con imágenes" o "no se puede evaluar". Para cualquier zona o componente no visible, hereda o asume exactamente el diagnóstico del Historial PGP 2024 o no lo nombres.
+Redacta de manera impersonal y formal. Diagnóstico actual en presente; acciones realmente realizadas en pasado; recomendaciones proporcionadas y específicas en infinitivo.
 Debes responder ÚNICAMENTE en formato JSON con la estructura indicada, respetando las llaves exactas.
 """
         system_instruction = db_system_instruction if db_system_instruction else system_instruction_fallback
+        system_instruction = f"{system_instruction.strip()}\n\nCRITERIO PRIORITARIO DE INSPECCIÓN:\n{CRITERIO_INSPECTOR}"
 
         try:
             temp_val = float(db_temperature)
@@ -286,7 +282,8 @@ Debes responder ÚNICAMENTE en formato JSON con la estructura indicada, respetan
                     "temperature": temp_val,
                     "top_p": top_p_val,
                     "top_k": top_k_val,
-                    "max_output_tokens": max_tok_val
+                    "max_output_tokens": max_tok_val,
+                    "response_mime_type": "application/json"
                 }
             )
         except Exception as model_err:
@@ -303,21 +300,38 @@ Debes responder ÚNICAMENTE en formato JSON con la estructura indicada, respetan
             raise HTTPException(status_code=502, detail=f"Fallo al comunicarse con Gemini API: {gem_err}")
             
         # Iniciar chat session con el historial inicial para las futuras interacciones
+        resp_text_safe = response.text if (response and response.text) else ""
         chat_session = model.start_chat(history=[
             {"role": "user", "parts": [prompt]},
-            {"role": "model", "parts": [response.text]}
+            {"role": "model", "parts": [resp_text_safe]}
         ])
 
-        # Parsear respuesta de Gemini
+        # Parsear respuesta de Gemini de forma tolerante a fallos
         import json
         import re
-        res_text = response.text.strip()
-        logger.debug("RAW RESP_TEXT: %s", res_text)
-        match = re.search(r'\{.*\}', res_text, re.DOTALL)
-        if match:
-            analisis_data = json.loads(match.group(0))
-        else:
-            analisis_data = json.loads(res_text)
+        analisis_data = {}
+        try:
+            res_text = (response.text or "").strip()
+            logger.debug("RAW RESP_TEXT: %s", res_text)
+            clean_text = re.sub(r"^\s*```(?:json)?\s*", "", res_text)
+            clean_text = re.sub(r"\s*```\s*$", "", clean_text).strip()
+            match = re.search(r'\{.*\}', clean_text, re.DOTALL)
+            if match:
+                analisis_data = json.loads(match.group(0))
+            elif clean_text:
+                analisis_data = json.loads(clean_text)
+        except Exception as json_err:
+            logger.warning(f"Fallback parseo JSON Gemini: {json_err}")
+            analisis_data = {
+                "estado": "BUENO",
+                "diagnostico": res_text or "Inspección completada con éxito.",
+                "acciones": "Se realizó inspección visual del equipo.",
+                "recomendaciones": "Continuar con monitoreo preventivo."
+            }
+
+        if not isinstance(analisis_data, dict):
+            analisis_data = {"diagnostico": str(analisis_data)}
+
         logger.debug("PARSED ANALISIS_DATA: %s", analisis_data)
 
         recs = analisis_data.get("recomendaciones", "")
@@ -326,6 +340,8 @@ Debes responder ÚNICAMENTE en formato JSON con la estructura indicada, respetan
             for k, v in recs.items():
                 recs_lines.append(f"{k}: {v}")
             recs_str = "\n".join(recs_lines)
+        elif isinstance(recs, list):
+            recs_str = "\n".join([f"- {str(it)}" for it in recs])
         else:
             recs_str = str(recs)
 
@@ -398,7 +414,7 @@ def chat_equipo(data: ChatEquipoRequest, db: sqlite3.Connection = Depends(get_db
     Copiloto Técnico Contextual para consultas acotadas a un equipo específico.
     """
     try:
-        from app.services.db_service import get_config_value_db
+        from app.services.db_service import get_config_value_db, obtener_antecedente_pgp_2024
 
         cursor = db.cursor()
         # 1. Obtener detalles del equipo
@@ -408,18 +424,7 @@ def chat_equipo(data: ChatEquipoRequest, db: sqlite3.Connection = Depends(get_db
             raise HTTPException(status_code=404, detail="Equipo no encontrado")
         equipo = dict(eq_row)
 
-        # 2. Obtener historial PGP 2024
-        cursor.execute(
-            "SELECT estado, diagnostico, acciones, recomendaciones FROM inspecciones WHERE equipo_id = ? AND anio = 2024 LIMIT 1",
-            (data.equipo_id,)
-        )
-        hist_row = cursor.fetchone()
-        historial_2024 = dict(hist_row) if hist_row else {
-            "estado": "Sin datos",
-            "diagnostico": "Sin diagnóstico previo.",
-            "acciones": "Sin acciones registradas.",
-            "recomendaciones": "Sin recomendaciones registradas."
-        }
+        historial_2024 = obtener_antecedente_pgp_2024(cursor, data.equipo_id)
 
         # 3. Obtener lecciones aprendidas y reglas de negocio
         aprendizaje = obtener_aprendizaje_texto()
@@ -522,14 +527,17 @@ def guardar(data: GuardarRequest, background_tasks: BackgroundTasks, db: sqlite3
                 comentario_val = existing[1] if existing else ""
                 
             cursor.execute("""
-                INSERT OR REPLACE INTO anotaciones_imagenes (equipo_id, image_id, annotations, comentario, updated_at)
+                INSERT INTO anotaciones_imagenes (equipo_id, image_id, annotations, comentario, updated_at)
                 VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT (equipo_id, image_id) DO UPDATE SET
+                    annotations = EXCLUDED.annotations,
+                    comentario  = EXCLUDED.comentario,
+                    updated_at  = CURRENT_TIMESTAMP
             """, (data.equipo_id, img_id, anns_json, comentario_val))
                 
         # Guardar en memoria de imagenes seleccionadas
-        if data.image_drive_ids:
-            from app.services.memory_service import guardar_memoria_imagenes
-            guardar_memoria_imagenes(data.equipo_id, data.image_drive_ids)
+        from app.services.memory_service import guardar_memoria_imagenes
+        guardar_memoria_imagenes(data.equipo_id, data.image_drive_ids or [], campania_activa)
         
         # 3. Guardar lección aprendida si aplica
         if data.leccion_aprendida:

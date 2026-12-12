@@ -2,9 +2,11 @@ import os
 import re
 import json
 import logging
+from typing import Optional, List, Dict, Any
 from dotenv import load_dotenv
 import google.generativeai as genai
 from google.generativeai import GenerativeModel
+from app.config.prompts import CRITERIO_INSPECTOR
 
 load_dotenv()
 
@@ -16,12 +18,30 @@ logger = logging.getLogger(__name__)
 _modelo_cache: dict = {}
 
 
+def sanitizar_nombre_modelo_gemini(modelo_solicitado: Optional[str]) -> str:
+    """
+    Normaliza y asegura un nombre de modelo válido para la API de Google Gemini.
+    Si se solicita un modelo deprecado (ej. 'gemini-1.5-flash'), actualiza a 'gemini-2.5-flash'.
+    """
+    if not modelo_solicitado or not str(modelo_solicitado).strip():
+        return "gemini-2.5-flash"
+    
+    clean_model = str(modelo_solicitado).strip()
+    clean_lower = clean_model.lower()
+    if clean_lower in ("gemini-1.5-flash", "gemini-1.5-pro", "gemini-1.0-pro"):
+        logger.warning(f"Modelo deprecado '{modelo_solicitado}' en Google AI. Normalizando a 'gemini-2.5-flash'.")
+        return "gemini-2.5-flash"
+    
+    return clean_model
+
+
 def inicializar_gemini() -> GenerativeModel:
     # Import diferido para evitar una dependencia circular con db_service.
     from app.services.db_service import get_config_value_db
     try:
-        api_key = get_config_value_db("google_api_key") or os.getenv("GEMINI_API_KEY")
-        nombre_modelo = get_config_value_db("gemini_model") or "gemini-3.5-flash"
+        api_key = get_config_value_db("google_api_key") or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+        raw_modelo = get_config_value_db("gemini_model") or os.getenv("GEMINI_MODEL") or "gemini-2.5-flash"
+        nombre_modelo = sanitizar_nombre_modelo_gemini(raw_modelo)
 
         if not api_key:
             logger.warning("google_api_key no configurada en BD ni GEMINI_API_KEY en variables de entorno.")
@@ -107,6 +127,7 @@ def interpretar_dictado_inspeccion(texto_dictado: str, equipo_info: str = "") ->
             f"El inspector ha grabado el siguiente dictado de voz sobre un equipo ({equipo_info}):\n"
             f"\"\"\"{texto_dictado}\"\"\"\n\n"
             "Interpreta el dictado y extrae la información organizándola en los campos correspondientes.\n"
+            f"Criterio de inspección: {CRITERIO_INSPECTOR}\n"
             "Responde ÚNICAMENTE en formato JSON válido con la siguiente estructura:\n"
             "{\n"
             '  "diagnostico": "Descripción clara de hallazgos técnicos del estado actual...",\n'
@@ -239,7 +260,7 @@ def consultar_asistente_equipo(
 - Material: {equipo.get('material', 'N/A')}
 - Criticidad: {equipo.get('criticidad', 'N/A')}
 
-ANTECEDENTES HISTÓRICOS (PGP 2024):
+ANTECEDENTES HISTÓRICOS (PGP 2024, última campaña anterior disponible porque no hubo PGP 2025):
 - Estado: {historial_2024.get('estado', 'Sin datos')}
 - Diagnóstico previo: {historial_2024.get('diagnostico', 'Sin datos')}
 - Acciones previas: {historial_2024.get('acciones', 'Sin datos')}
@@ -249,10 +270,13 @@ LECCIONES APRENDIDAS Y REGLAS DE NEGOCIO:
 {reglas_negocio or 'Reglas generales de inspección de recipientes, cañerías y tanques.'}
 {f"Lecciones aprendidas: {aprendizaje}" if aprendizaje else ""}
 
+CRITERIO PRIORITARIO DE REDACCIÓN Y SEVERIDAD:
+{CRITERIO_INSPECTOR}
+
 DIRECTIVAS CRÍTICAS DE COMPORTAMIENTO (GUARDRAILS):
 1. TU ENFOQUE ES EXCLUSIVO: Solo responde dudas sobre este equipo específico, su material, modos de falla, normativas de inspección y antecedentes históricos.
 2. PREGUNTAS FUERA DE ÁMBITO: Si el usuario te pregunta sobre temas ajenos a la inspección o a este equipo, declina amablemente y recuérdale que estás enfocado en la inspección de {equipo.get('nombre')}.
-3. MATERIALES PLÁSTICOS (FRP, ACRBA, PP): Recuerda siempre las precauciones de sobreajuste de bulonería, fisuras en bridas y compatibilidad química si aplica.
+3. MATERIALES PLÁSTICOS (FRP, ACRBA, PP): Considera compatibilidad química, bridas y fijaciones cuando haya evidencia pertinente; el material por sí solo no justifica un recambio general.
 
 {formato_instruccion}
 """

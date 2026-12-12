@@ -1,5 +1,7 @@
 'use client';
 import { useState, useEffect } from 'react';
+import Link from 'next/link';
+import ModernInspectorLayout from '../components/ModernInspectorLayout';
 import Sidebar from '../components/Sidebar';
 import InspectionPanel from '../components/InspectionPanel';
 import ManualPanel from '../components/ManualPanel';
@@ -27,13 +29,85 @@ export default function Home() {
 
 function DashboardContent() {
   const { user, token, loading, logout } = useAuth();
-  const [equipoSeleccionado, setEquipoSeleccionado] = useState(null);
-  const [empresaSeleccionada, setEmpresaSeleccionada] = useState(null);
+  const [mounted, setMounted] = useState(false);
+
+  useEffect(() => {
+    setMounted(true);
+  }, []);
+  
+  const [equipoSeleccionado, setEquipoSeleccionado] = useState(() => {
+    if (typeof window !== 'undefined') {
+      const saved = localStorage.getItem('dashboard_equipo_id');
+      return saved ? parseInt(saved, 10) || null : null;
+    }
+    return null;
+  });
+
+  const [empresaSeleccionada, setEmpresaSeleccionada] = useState(() => {
+    if (typeof window !== 'undefined') {
+      return localStorage.getItem('dashboard_empresa_id') || null;
+    }
+    return null;
+  });
+
   const [empresas, setEmpresas] = useState([]);
-  const [ubicacionSeleccionada, setUbicacionSeleccionada] = useState('');
-  const [activeTab, setActiveTab] = useState('MANUAL'); // MANUAL, FACTORY, HISTORY, REPORTS, SETTINGS, MINUTA
+
+  const [ubicacionSeleccionada, setUbicacionSeleccionada] = useState(() => {
+    if (typeof window !== 'undefined') {
+      return localStorage.getItem('dashboard_ubicacion_id') || '';
+    }
+    return '';
+  });
+
+  const [activeTab, setActiveTab] = useState(() => {
+    if (typeof window !== 'undefined') {
+      return localStorage.getItem('dashboard_active_tab') || 'MANUAL';
+    }
+    return 'MANUAL';
+  });
+
+  const [useModernLayout, setUseModernLayout] = useState(() => {
+    if (typeof window !== 'undefined') {
+      const saved = localStorage.getItem('pref_modern_layout');
+      return saved !== 'false';
+    }
+    return true;
+  });
+
   const [showUserMenu, setShowUserMenu] = useState(false);
   const [showHelp, setShowHelp] = useState(false);
+  const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
+
+  const handleSelectTab = (tabId) => {
+    setActiveTab(tabId);
+    if (typeof window !== 'undefined') {
+      localStorage.setItem('dashboard_active_tab', tabId);
+    }
+  };
+
+  const handleSelectEquipo = (id) => {
+    setEquipoSeleccionado(id);
+    if (typeof window !== 'undefined') {
+      if (id) localStorage.setItem('dashboard_equipo_id', id.toString());
+      else localStorage.removeItem('dashboard_equipo_id');
+    }
+  };
+
+  const handleSelectEmpresa = (empId) => {
+    setEmpresaSeleccionada(empId);
+    if (typeof window !== 'undefined') {
+      if (empId) localStorage.setItem('dashboard_empresa_id', empId.toString());
+      else localStorage.removeItem('dashboard_empresa_id');
+    }
+  };
+
+  const handleSelectUbicacion = (ubiId) => {
+    setUbicacionSeleccionada(ubiId);
+    if (typeof window !== 'undefined') {
+      if (ubiId) localStorage.setItem('dashboard_ubicacion_id', ubiId.toString());
+      else localStorage.removeItem('dashboard_ubicacion_id');
+    }
+  };
 
   // Cargar lista de empresas para resolver el nombre completo
   useEffect(() => {
@@ -48,7 +122,12 @@ function DashboardContent() {
           const list = await res.json();
           setEmpresas(list);
           if (Array.isArray(list) && list.length > 0) {
-            setEmpresaSeleccionada(prev => prev || list[0].id);
+            setEmpresaSeleccionada(prev => {
+              if (prev) return prev;
+              const defaultId = list[0].id;
+              if (typeof window !== 'undefined') localStorage.setItem('dashboard_empresa_id', defaultId.toString());
+              return defaultId;
+            });
           }
         }
       } catch (err) {
@@ -102,7 +181,7 @@ function DashboardContent() {
     }).format(new Date())
   );
 
-  if (loading) {
+  if (!mounted || loading) {
     return (
       <div className="session-loader">
         <div className="spinner" />
@@ -113,6 +192,20 @@ function DashboardContent() {
 
   if (!user) {
     return <Login />;
+  }
+
+  if (useModernLayout) {
+    return (
+      <main className="app-container" style={{ position: 'relative' }}>
+        <OfflineBanner />
+        <ModernInspectorLayout
+          onToggleLegacyView={() => {
+            setUseModernLayout(false);
+            if (typeof window !== 'undefined') localStorage.setItem('pref_modern_layout', 'false');
+          }}
+        />
+      </main>
+    );
   }
 
   const tabs = [
@@ -127,33 +220,76 @@ function DashboardContent() {
       <OfflineBanner />
       <Sidebar
         onSelectEquipo={(id) => {
-          setEquipoSeleccionado(id);
-          if (id) setActiveTab('FACTORY');
+          handleSelectEquipo(id);
+          if (id) handleSelectTab('FACTORY');
+          setIsMobileSidebarOpen(false);
         }}
-        onSelectEmpresa={setEmpresaSeleccionada}
+        equipoSeleccionado={equipoSeleccionado}
+        onSelectEmpresa={handleSelectEmpresa}
+        empresaSeleccionada={empresaSeleccionada}
         selectedUbicacionId={ubicacionSeleccionada}
-        onSelectUbicacion={setUbicacionSeleccionada}
+        onSelectUbicacion={handleSelectUbicacion}
         activeTab={activeTab}
-        onChangeTab={setActiveTab}
+        onChangeTab={(tab) => {
+          handleSelectTab(tab);
+          setIsMobileSidebarOpen(false);
+        }}
+        isOpenMobile={isMobileSidebarOpen}
+        onCloseMobile={() => setIsMobileSidebarOpen(false)}
       />
+
+      {isMobileSidebarOpen && (
+        <div
+          className="sidebar-backdrop"
+          onClick={() => setIsMobileSidebarOpen(false)}
+        />
+      )}
 
       <div className="main-content" style={{ display: 'flex', flexDirection: 'column' }}>
 
         {/* Cabecera global: campaña, pestañas, empresa seleccionada y perfil */}
         <header className="app-header">
-          <div>
-            <div className="eyebrow">Campaña PGP 2026 · En curso</div>
-            <nav className="tab-nav">
-              {tabs.map((tab) => (
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.8rem', flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="mobile-sidebar-toggle-btn"
+              onClick={() => setIsMobileSidebarOpen(prev => !prev)}
+              title="Abrir menú de activos y empresa"
+            >
+              ☰ <span>Activos</span>
+            </button>
+            <div>
+              <div className="eyebrow">Campaña PGP 2026 · En curso</div>
+              <nav className="tab-nav">
+                {tabs.map((tab) => (
+                  <button
+                    key={tab.id}
+                    className={`tab${activeTab === tab.id ? ' active' : ''}`}
+                    onClick={() => handleSelectTab(tab.id)}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
                 <button
-                  key={tab.id}
-                  className={`tab${activeTab === tab.id ? ' active' : ''}`}
-                  onClick={() => setActiveTab(tab.id)}
+                  type="button"
+                  onClick={() => {
+                    setUseModernLayout(true);
+                    if (typeof window !== 'undefined') localStorage.setItem('pref_modern_layout', 'true');
+                  }}
+                  className="tab"
+                  style={{
+                    background: 'linear-gradient(135deg, #0284c7, #6366f1)',
+                    color: '#ffffff',
+                    fontWeight: 700,
+                    boxShadow: '0 0 12px rgba(99, 102, 241, 0.35)',
+                    border: '1px solid rgba(255, 255, 255, 0.2)'
+                  }}
+                  title="Cambiar a la nueva vista del boceto"
                 >
-                  {tab.label}
+                  ✨ Nueva Disposición
                 </button>
-              ))}
-            </nav>
+              </nav>
+            </div>
           </div>
 
           {/* Componente de Avance de Ruta en Vivo */}
@@ -203,8 +339,7 @@ function DashboardContent() {
                 alt="Sulvy Logo" 
                 style={{ 
                   width: '100%', 
-                  height: 'auto',
-                  // Adaptive brightness filter based on modern UI aesthetics
+                  height: 'auto', 
                   filter: 'brightness(0.95)'
                 }} 
               />
@@ -248,7 +383,10 @@ function DashboardContent() {
               <div style={{ height: '100%' }}>
                 <h2 className="panel-heading panel-heading--accent">Carga manual</h2>
                 <p className="panel-sub">Activo · ID {equipoSeleccionado} · sin IA</p>
-                <ManualPanel equipoId={equipoSeleccionado} />
+                <ManualPanel 
+                  equipoId={equipoSeleccionado} 
+                  onChangeTab={setActiveTab}
+                />
               </div>
             ) : (
               <GlobalDashboard 
@@ -266,7 +404,10 @@ function DashboardContent() {
               <div style={{ height: '100%' }}>
                 <h2 className="panel-heading panel-heading--accent">Panel de inspección · IA</h2>
                 <p className="panel-sub">Activo · ID {equipoSeleccionado}</p>
-                <InspectionPanel equipoId={equipoSeleccionado} />
+                <InspectionPanel 
+                  equipoId={equipoSeleccionado} 
+                  onChangeTab={setActiveTab}
+                />
               </div>
             ) : (
               <div className="empty-state">
@@ -308,7 +449,12 @@ function DashboardContent() {
         </div>
       </div>
       {showHelp && <HelpModal onClose={() => setShowHelp(false)} />}
-      <MobileNav activeTab={activeTab} onChangeTab={setActiveTab} />
+      <MobileNav
+        activeTab={activeTab}
+        onChangeTab={setActiveTab}
+        onToggleSidebar={() => setIsMobileSidebarOpen(prev => !prev)}
+        isSidebarOpen={isMobileSidebarOpen}
+      />
     </main>
   );
 }

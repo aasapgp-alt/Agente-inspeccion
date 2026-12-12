@@ -25,6 +25,7 @@ class EquipoCreate(BaseModel):
     subcarpetas: Optional[List[str]] = ["Succion", "Impulsión"]
 
 
+@router.get("", response_model=Dict[str, Any])
 @router.get("/", response_model=Dict[str, Any])
 def list_equipos(
     empresa: Optional[str] = None,
@@ -36,7 +37,12 @@ def list_equipos(
     db: sqlite3.Connection = Depends(get_db)
 ):
     if ubicacion_id:
-        cursor = db.execute("SELECT * FROM equipos WHERE activo = 1 AND ubicacion_id = ?", (ubicacion_id,))
+        cursor = db.execute("""
+            SELECT e.*, dfc.nombre as drive_folder_nombre 
+            FROM equipos e 
+            LEFT JOIN drive_folders_cache dfc ON e.drive_folder_id = dfc.drive_id 
+            WHERE e.activo = 1 AND e.ubicacion_id = ?
+        """, (ubicacion_id,))
         equipos = [dict(row) for row in cursor.fetchall()]
         return {"equipos": equipos}
     
@@ -44,6 +50,7 @@ def list_equipos(
     equipos = db_service.obtener_lista_equipos_db(empresa=empresa, area=area, anio=anio, estado=estado, q=q)
     return {"equipos": equipos}
 
+@router.post("", response_model=Dict[str, Any])
 @router.post("/", response_model=Dict[str, Any])
 def create_equipo(equipo: EquipoCreate, db: sqlite3.Connection = Depends(get_db), current_user: dict = Depends(require_role("admin"))):
     try:
@@ -110,8 +117,12 @@ def create_equipo(equipo: EquipoCreate, db: sqlite3.Connection = Depends(get_db)
         if eq_drive_folder_id:
             try:
                 db.execute("""
-                    INSERT OR REPLACE INTO drive_folders_cache (drive_id, nombre, parent_id, updated_at)
+                    INSERT INTO drive_folders_cache (drive_id, nombre, parent_id, updated_at)
                     VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                    ON CONFLICT (drive_id) DO UPDATE SET
+                        nombre = EXCLUDED.nombre,
+                        parent_id = EXCLUDED.parent_id,
+                        updated_at = CURRENT_TIMESTAMP
                 """, (eq_drive_folder_id, folder_title, parent_id))
                 db.commit()
             except Exception as cache_err:
@@ -191,9 +202,14 @@ def get_equipo_inspeccion(id: int, anio: str, db: sqlite3.Connection = Depends(g
         raise HTTPException(status_code=404, detail="Inspección no encontrada para ese equipo y año")
     
     resp_data = dict(inspeccion)
-    if int(anio) == 2026:
+    from app.services.db_service import get_config_value_db
+    import re
+    campania_activa = get_config_value_db("reporte_campania", "PGP 2026")
+    anios_campania = re.findall(r"20\d{2}", campania_activa)
+    anio_activo = int(anios_campania[0]) if anios_campania else 2026
+    if int(anio) == anio_activo:
         from app.services.memory_service import obtener_memoria_imagenes
-        resp_data['image_drive_ids'] = obtener_memoria_imagenes(id)
+        resp_data['image_drive_ids'] = obtener_memoria_imagenes(id, campania_activa)
     else:
         resp_data['image_drive_ids'] = []
     return resp_data
@@ -245,4 +261,60 @@ def revertir_inspeccion_equipo(
         "estado_actual": "PENDIENTE",
         "motivo": motivo_texto
     }
+
+@router.get("/{id}/ficha", response_model=Dict[str, Any])
+def get_equipo_ficha(id: int, db: sqlite3.Connection = Depends(get_db)):
+    """
+    Endpoint consolidado para la Ficha de Equipo en una sola pantalla.
+    Devuelve los datos técnicos del equipo, su última inspección registrada
+    (de cualquier año), la lista de años históricos disponibles y el conteo de anotaciones.
+    """
+    equipo = db_service.obtener_equipo_db(id)
+    if not equipo:
+        raise HTTPException(status_code=404, detail="Equipo no encontrado")
+
+    cursor = db.cursor()
+    cursor.execute("""
+        SELECT *
+        FROM inspecciones
+        WHERE equipo_id = ?
+        ORDER BY anio DESC, id DESC
+    """, (id,))
+    inspecciones = [dict(r) for r in cursor.fetchall()]
+
+    # Enriquecer con memoria de imágenes 2026 si aplica
+    try:
+        from app.services.memory_service import obtener_memoria_imagenes
+        mem_imgs = obtener_memoria_imagenes(id)
+    except Exception:
+        mem_imgs = []
+
+    anios_disponibles = []
+    seen_years = set()
+    for insp in inspecciones:
+        anio = insp.get("anio")
+        if anio is not None and anio not in seen_years:
+            seen_years.add(anio)
+            anios_disponibles.append(anio)
+        if anio == 2026 and not insp.get("image_drive_ids") and mem_imgs:
+            insp["image_drive_ids"] = mem_imgs
+
+    ultima_inspeccion = inspecciones[0] if inspecciones else None
+
+    anotaciones_count = 0
+    try:
+        cursor.execute("SELECT COUNT(*) FROM anotaciones_imagenes WHERE equipo_id = ?", (id,))
+        row_cnt = cursor.fetchone()
+        anotaciones_count = row_cnt[0] if row_cnt else 0
+    except Exception:
+        anotaciones_count = 0
+
+    return {
+        "equipo": equipo,
+        "ultima_inspeccion": ultima_inspeccion,
+        "inspecciones": inspecciones,
+        "anios_disponibles": anios_disponibles,
+        "anotaciones_count": anotaciones_count,
+    }
+
 

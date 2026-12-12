@@ -202,6 +202,29 @@ def init_db():
         );
         """)
 
+        # Crear tabla reportes (reportes individuales)
+        print("Creando tabla reportes...")
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS reportes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            equipo_id INTEGER NOT NULL,
+            nombre_equipo TEXT NOT NULL,
+            codigo_equipo TEXT,
+            fecha_inspeccion DATETIME DEFAULT CURRENT_TIMESTAMP,
+            fecha_generacion DATETIME DEFAULT CURRENT_TIMESTAMP,
+            estado_general TEXT, -- 'BUENO', 'REGULAR', 'CRITICO', 'FUERA DE RUTA'
+            ruta_pdf_local TEXT,
+            ruta_pdf_drive TEXT,
+            tamanio_pdf INTEGER,
+            usuario_id INTEGER,
+            resumen_diagnostico TEXT,
+            numero_acta TEXT,
+            campania TEXT DEFAULT 'PGP 2026',
+            FOREIGN KEY (equipo_id) REFERENCES equipos(id) ON DELETE CASCADE,
+            FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON DELETE SET NULL
+        );
+        """)
+
         # Crear tabla versiones_reportes
         print("Creando tabla versiones_reportes...")
         cursor.execute("""
@@ -216,6 +239,45 @@ def init_db():
             fecha_generacion DATETIME DEFAULT CURRENT_TIMESTAMP,
             usuario_id INTEGER,
             notas TEXT,
+            FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON DELETE SET NULL
+        );
+        """)
+
+        # Crear tabla reportes_versiones (legacy)
+        print("Creando tabla reportes_versiones...")
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS reportes_versiones (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            inspeccion_id INTEGER NOT NULL,
+            version INTEGER NOT NULL,
+            ruta_pdf_local TEXT,
+            ruta_pdf_drive TEXT,
+            drive_file_id TEXT,
+            fecha_generacion DATETIME DEFAULT CURRENT_TIMESTAMP,
+            usuario_id INTEGER,
+            notas TEXT,
+            FOREIGN KEY (inspeccion_id) REFERENCES inspecciones(id) ON DELETE CASCADE,
+            FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON DELETE SET NULL
+        );
+        """)
+
+        # Crear tabla libros_completos
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS libros_completos (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            campania TEXT,
+            fecha_generacion DATETIME DEFAULT CURRENT_TIMESTAMP,
+            usuario_id INTEGER,
+            estado TEXT,
+            progreso INTEGER DEFAULT 0,
+            ruta_pdf_local TEXT,
+            ruta_pdf_drive TEXT,
+            drive_file_id TEXT,
+            tamanio_pdf INTEGER,
+            numero_equipos INTEGER,
+            resumen_estados TEXT,
+            filtros_aplicados TEXT,
+            error_mensaje TEXT,
             FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON DELETE SET NULL
         );
         """)
@@ -235,12 +297,30 @@ def init_db():
         );
         """)
 
-        # Verificar si la columna comentario existe en anotaciones_imagenes, y si no, agregarla
+        # Verificar columnas adicionales
         cursor.execute("PRAGMA table_info(anotaciones_imagenes)")
         columns = {row[1] for row in cursor.fetchall()}
         if "comentario" not in columns:
             print("Agregando columna 'comentario' a la tabla anotaciones_imagenes...")
             cursor.execute("ALTER TABLE anotaciones_imagenes ADD COLUMN comentario TEXT")
+
+        cursor.execute("PRAGMA table_info(inspecciones)")
+        columns = {row[1] for row in cursor.fetchall()}
+        if "error_generacion" not in columns:
+            print("Agregando columna 'error_generacion' a la tabla inspecciones...")
+            cursor.execute("ALTER TABLE inspecciones ADD COLUMN error_generacion TEXT")
+
+        cursor.execute("PRAGMA table_info(equipos)")
+        columns = {row[1] for row in cursor.fetchall()}
+        if "drive_folder_id" not in columns:
+            print("Agregando columna 'drive_folder_id' a la tabla equipos...")
+            cursor.execute("ALTER TABLE equipos ADD COLUMN drive_folder_id TEXT")
+
+        cursor.execute("PRAGMA table_info(ubicaciones)")
+        columns = {row[1] for row in cursor.fetchall()}
+        if "created_at" not in columns:
+            print("Agregando columna 'created_at' a la tabla ubicaciones...")
+            cursor.execute("ALTER TABLE ubicaciones ADD COLUMN created_at DATETIME DEFAULT CURRENT_TIMESTAMP")
 
         # Crear tabla configuracion con soporte para migración desde esquema viejo
         print("Verificando tabla configuracion...")
@@ -347,6 +427,7 @@ def init_db():
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_campanias_empresa ON campanias(empresa_id)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_drive_folders_drive_id ON drive_folders_cache(drive_id)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_drive_folders_parent_id ON drive_folders_cache(parent_id)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_inspecciones_equipo ON inspecciones(equipo_id)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_aprendizaje_equipo ON aprendizaje(equipo)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_plan_inspeccion_diaria_fecha ON plan_inspeccion_diaria(usuario_id, fecha)")
         
@@ -403,7 +484,7 @@ def init_db():
             ("google_api_key", "", "string", "API Key de Google Cloud Platform / Gemini API", "drive", 1),
             ("drive_folder_id", legacy_drive_folder if legacy_drive_folder else "", "string", "ID de la carpeta raíz de Google Drive para almacenamiento", "drive", 1),
             # IA
-            ("gemini_model", "gemini-3.5-flash", "string", "Modelo de Gemini utilizado para análisis de activos", "ia", 1),
+            ("gemini_model", "gemini-1.5-flash", "string", "Modelo de Gemini utilizado para análisis de activos", "ia", 1),
             ("max_tokens", "4096", "number", "Máximo número de tokens de salida en la respuesta de la IA", "ia", 1),
             ("system_instruction", "Eres un inspector industrial experto en activos mecánicos, piletas y cañerías de proceso (FRP, ACRBA) redactando un informe técnico formal.\nDebes redactar todo de manera estrictamente impersonal y formal.\nEstá completamente prohibido usar la primera persona del singular (\"yo\", \"he verificado\", \"mi inspección\") y verbos en pasado en primera persona (no \"inspeccioné\", \"revisé\").\n- Para el DIAGNÓSTICO: Describe el estado actual o hechos únicamente en tiempo presente impersonal (ej: \"El tramo de cañería presenta...\", \"Se observa desgaste...\"). Compara con el historial PGP 2024 provisto.\n- Para las ACCIONES: Escribe en pasado impersonal, describiendo qué hizo el inspector (ej. \"Se realizó inspección externa\", \"Se realizó apertura de bridas o carreteles\", \"Se realizó inspección visual externa anual\"). Compara con la PGP 2024.\n- Para las RECOMENDACIONES: Escribe siempre las tareas a futuro usando verbos en INFINITIVO (ej: \"Continuar con...\", \"Proceder a...\", \"Informar al área...\", \"Reemplazar...\").\nNo menciones nunca limitaciones de fotos ni digas que \"no se cuenta con imágenes\" o \"no se puede evaluar\". Para cualquier zona o componente no visible, hereda o asume exactamente el diagnóstico del Historial PGP 2024 o no lo nombres.\nDebes responder ÚNICAMENTE en formato JSON con la estructura indicada, respetando las llaves exactas.", "string", "Instrucciones del sistema para la IA (Gemini)", "ia", 1),
             ("reglas_negocio", "REGLAS ESTRICTAS DE ANÁLISIS (obligatorias):\n1. TONO IMPERSONAL Y DIRECTIVO (FORMATO ESTÁNDAR): Redacta todo el informe de forma impersonal y objetiva. Está estrictamente prohibido usar la primera persona del singular (\"yo\", \"he verificado\", \"encuentro\", \"mi inspección\") y verbos en pasado para describir tus acciones (no \"inspeccioné\", \"revisé\", \"encontré\").\n   - Para el DIAGNÓSTICO: Utiliza el tiempo presente para describir el estado actual, hechos o situaciones del activo (ej: \"El tramo de cañería presenta...\", \"Se observa desgaste...\", \"La línea existente presta servicio desde...\").\n   - Para las ACCIONES y RECOMENDACIONES: Utiliza verbos en INFINITIVO como instrucción impersonal directiva (ej: \"Continuar con...\", \"Proceder a...\", \"Informar al área...\", \"Reemplazar elementos...\", \"Solicitar el drenaje...\").\n2. COMPONENTES SIN FOTO O NO VISIBLES: Está estrictamente prohibido redactar disculpas, justificaciones o aclarar que \"no se cuenta con fotos de la válvula\" o \"no se puede evaluar por falta de imágenes\". Si un componente o aspecto (como válvulas, anclajes, soportes, etc.) no es visible en las imágenes adjuntas:\n   - Copia exactamente el diagnóstico y estado correspondiente que figura en el \"Historial del PGP 2024\" para ese componente.\n   - O bien omite completamente cualquier mención del componente si tampoco existe en el historial.\n   - Jamás expongas dudas o limitaciones técnicas por falta de fotos en tu respuesta final.\n3. PROHIBIDO INFERIR DETERIORO INVISIBLE: Analiza ÚNICAMENTE la evidencia visual real. No asumas ni inventes desgastes que no sean claramente visibles.\n4. NORMALIZACIÓN DE ESTADOS: El estado debe ser estrictamente uno de: 'BUENO', 'REGULAR', 'CRITICO' o 'FUERA DE RUTA'.\n5. CRITICIDAD: Cualquier fisura, pérdida de fluido importante o daño estructural evidente y visible debe clasificarse como 'CRITICO'.", "string", "Reglas de negocio e instrucciones detalladas del prompt", "ia", 1),

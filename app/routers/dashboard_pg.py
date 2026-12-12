@@ -25,16 +25,18 @@ def get_dashboard_stats(empresa_id: Optional[int] = None, db: sqlite3.Connection
     else:
         eq_filter = "WHERE e.activo = 1"
 
-    # Obtener todas las inspecciones más recientes de los equipos activos
+    # Para la campaña activa, contar como inspeccionado solo un estado técnico,
+    # no una fila preliminar que todavía figura PENDIENTE.
     query = f"""
         SELECT e.id as equipo_id, e.ubicacion_id, 
-               (SELECT estado FROM inspecciones WHERE equipo_id = e.id ORDER BY id DESC LIMIT 1) as estado,
-               (SELECT COUNT(*) FROM inspecciones WHERE equipo_id = e.id AND anio = ?) as has_campaign_inspection
+               COALESCE((SELECT estado FROM inspecciones WHERE equipo_id = e.id AND anio = ? ORDER BY id DESC LIMIT 1), 'PENDIENTE') as estado,
+               (SELECT COUNT(*) FROM inspecciones WHERE equipo_id = e.id AND anio = ?
+                AND UPPER(TRIM(COALESCE(estado, ''))) NOT IN ('', 'PENDIENTE', 'SIN DATOS', 'NO INSPECCIONADO')) as has_campaign_inspection
         FROM equipos e
         {eq_filter}
     """
     
-    cursor.execute(query, [anio_campania] + eq_params)
+    cursor.execute(query, [anio_campania, anio_campania] + eq_params)
     equipos_insps = [dict(row) for row in cursor.fetchall()]
     
     critical_alerts = 0
@@ -128,7 +130,7 @@ def list_factories(empresa_id: Optional[int] = None, db: sqlite3.Connection = De
     if empresa_id:
         eq_query = """
             SELECT e.ubicacion_id,
-                   COALESCE((SELECT estado FROM inspecciones WHERE equipo_id = e.id ORDER BY id DESC LIMIT 1), 'BUENO') as estado
+                   COALESCE((SELECT estado FROM inspecciones WHERE equipo_id = e.id ORDER BY id DESC LIMIT 1), 'PENDIENTE') as estado
             FROM equipos e
             JOIN ubicaciones u ON e.ubicacion_id = u.id
             WHERE e.activo = 1 AND u.empresa_id = ?
@@ -137,7 +139,7 @@ def list_factories(empresa_id: Optional[int] = None, db: sqlite3.Connection = De
     else:
         eq_query = """
             SELECT e.ubicacion_id,
-                   COALESCE((SELECT estado FROM inspecciones WHERE equipo_id = e.id ORDER BY id DESC LIMIT 1), 'BUENO') as estado
+                   COALESCE((SELECT estado FROM inspecciones WHERE equipo_id = e.id ORDER BY id DESC LIMIT 1), 'PENDIENTE') as estado
             FROM equipos e
             WHERE e.activo = 1
         """
@@ -158,6 +160,7 @@ def list_factories(empresa_id: Optional[int] = None, db: sqlite3.Connection = De
         good_cnt = 0
         alert_cnt = 0
         broken_cnt = 0
+        pending_cnt = 0
         
         for est_raw in states:
             est = str(est_raw or '').upper()
@@ -165,12 +168,19 @@ def list_factories(empresa_id: Optional[int] = None, db: sqlite3.Connection = De
                 broken_cnt += 1
             elif 'REGULAR' in est:
                 alert_cnt += 1
+            elif 'PEND' in est or not est:
+                pending_cnt += 1
             else:
                 good_cnt += 1
                     
         factories.append({
             "id": ubi['id'],
             "name": ubi['nombre'],
+            "total": total_cnt,
+            "buenos": good_cnt,
+            "regulares": alert_cnt,
+            "criticos": broken_cnt,
+            "pendientes": pending_cnt,
             "good": round((good_cnt / total_cnt) * 100),
             "alert": round((alert_cnt / total_cnt) * 100),
             "broken": round((broken_cnt / total_cnt) * 100)
@@ -203,7 +213,9 @@ def get_asset_history(empresa_id: Optional[int] = None, db: sqlite3.Connection =
             e.temperatura_diseno,
             (SELECT diagnostico FROM inspecciones WHERE equipo_id = e.id AND diagnostico IS NOT NULL AND diagnostico != '' ORDER BY anio DESC LIMIT 1) as diagnostico,
             (SELECT recomendaciones FROM inspecciones WHERE equipo_id = e.id AND recomendaciones IS NOT NULL AND recomendaciones != '' ORDER BY anio DESC LIMIT 1) as recomendaciones,
-            (SELECT acciones FROM inspecciones WHERE equipo_id = e.id AND acciones IS NOT NULL AND acciones != '' ORDER BY anio DESC LIMIT 1) as acciones
+            (SELECT acciones FROM inspecciones WHERE equipo_id = e.id AND acciones IS NOT NULL AND acciones != '' ORDER BY anio DESC LIMIT 1) as acciones,
+            (SELECT anio FROM inspecciones WHERE equipo_id = e.id ORDER BY anio DESC, id DESC LIMIT 1) as ultima_inspeccion_anio,
+            (SELECT COALESCE(updated_at, created_at) FROM inspecciones WHERE equipo_id = e.id ORDER BY anio DESC, id DESC LIMIT 1) as ultima_inspeccion_fecha
         FROM equipos e
         LEFT JOIN ubicaciones u ON e.ubicacion_id = u.id
         LEFT JOIN empresas emp ON u.empresa_id = emp.id
@@ -232,6 +244,8 @@ def get_asset_history(empresa_id: Optional[int] = None, db: sqlite3.Connection =
             "temperatura_diseno": row["temperatura_diseno"] or 0,
             "diagnostico": row["diagnostico"] or "",
             "recomendaciones": row["recomendaciones"] or "",
-            "acciones": row["acciones"] or ""
+            "acciones": row["acciones"] or "",
+            "ultima_inspeccion_anio": row["ultima_inspeccion_anio"],
+            "ultima_inspeccion_fecha": row["ultima_inspeccion_fecha"]
         })
     return results

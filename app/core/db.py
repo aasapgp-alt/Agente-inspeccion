@@ -81,6 +81,32 @@ def adapt_sql_for_pg(sql: str) -> str:
     # Adaptar GLOB '[0-9]*' -> ~ '^[0-9]'
     adapted = re.sub(r"GLOB\s*'\[0-9\]\*'", r"~ '^[0-9]'", adapted, flags=re.IGNORECASE)
 
+    # Adaptar INSERT OR REPLACE INTO anotaciones_imagenes
+    if re.search(r'INSERT\s+OR\s+REPLACE\s+INTO\s+anotaciones_imagenes', adapted, flags=re.IGNORECASE):
+        adapted = re.sub(
+            r'INSERT\s+OR\s+REPLACE\s+INTO\s+anotaciones_imagenes\s*\(([^)]+)\)\s*VALUES\s*\(([^)]+)\)',
+            r'INSERT INTO anotaciones_imagenes (\1) VALUES (\2) ON CONFLICT (equipo_id, image_id) DO UPDATE SET annotations = EXCLUDED.annotations, comentario = EXCLUDED.comentario, updated_at = EXCLUDED.updated_at',
+            adapted,
+            flags=re.IGNORECASE
+        )
+
+    # Adaptar INSERT OR REPLACE INTO drive_folders_cache
+    if re.search(r'INSERT\s+OR\s+REPLACE\s+INTO\s+drive_folders_cache', adapted, flags=re.IGNORECASE):
+        adapted = re.sub(
+            r'INSERT\s+OR\s+REPLACE\s+INTO\s+drive_folders_cache\s*\(([^)]+)\)\s*VALUES\s*\(([^)]+)\)',
+            r'INSERT INTO drive_folders_cache (\1) VALUES (\2) ON CONFLICT (drive_id) DO UPDATE SET nombre = EXCLUDED.nombre, parent_id = EXCLUDED.parent_id, updated_at = EXCLUDED.updated_at',
+            adapted,
+            flags=re.IGNORECASE
+        )
+
+    # Adaptar INSERT OR IGNORE INTO
+    adapted = re.sub(
+        r'INSERT\s+OR\s+IGNORE\s+INTO\s+(\w+)\s*\(([^)]+)\)\s*VALUES\s*\(([^)]+)\)',
+        r'INSERT INTO \1 (\2) VALUES (\3) ON CONFLICT DO NOTHING',
+        adapted,
+        flags=re.IGNORECASE
+    )
+
     return adapted
 
 
@@ -117,20 +143,45 @@ class PostgresCursorWrapper:
     def fetchmany(self, size=None):
         return self._cursor.fetchmany(size) if size else self._cursor.fetchmany()
 
+    def execute_returning_id(self, query: str, vars: Any = None):
+        """Ejecuta una inserción agregando RETURNING id y devuelve el ID generado."""
+        pg_query = adapt_sql_for_pg(query)
+        if not re.search(r'\bRETURNING\b', pg_query, flags=re.IGNORECASE):
+            pg_query = pg_query.rstrip().rstrip(';') + " RETURNING id"
+        if vars is not None:
+            if isinstance(vars, list):
+                vars = tuple(vars)
+            elif not isinstance(vars, (tuple, dict)):
+                vars = (vars,)
+            self._cursor.execute(pg_query, vars)
+        else:
+            self._cursor.execute(pg_query)
+        row = self._cursor.fetchone()
+        if row is None:
+            return None
+        return row["id"] if isinstance(row, dict) or hasattr(row, "__getitem__") else row[0]
+
     @property
     def rowcount(self):
         return self._cursor.rowcount
 
     @property
     def lastrowid(self):
-        # En Postgres, si no se usó RETURNING, se intenta consultarlastval()
+        # En Postgres, si no se usó RETURNING, se intenta consultar lastval() protegido con SAVEPOINT
         try:
             with self._conn._raw_conn.cursor() as cur:
-                cur.execute("SELECT lastval()")
-                row = cur.fetchone()
-                return row[0] if row else None
+                cur.execute("SAVEPOINT lastrowid_sp")
+                try:
+                    cur.execute("SELECT lastval()")
+                    row = cur.fetchone()
+                    cur.execute("RELEASE SAVEPOINT lastrowid_sp")
+                    return row[0] if row else None
+                except Exception:
+                    cur.execute("ROLLBACK TO SAVEPOINT lastrowid_sp")
+                    return None
         except Exception:
             return None
+
 
     @property
     def description(self):
@@ -147,6 +198,30 @@ class PostgresCursorWrapper:
 
     def __iter__(self):
         return iter(self._cursor)
+
+
+def execute_insert_returning_id(cursor: Any, query: str, vars: Any = None) -> Any:
+    """
+    Ejecuta un INSERT y retorna el ID generado de forma transparente
+    tanto en PostgreSQL (PostgresCursorWrapper) como en SQLite (sqlite3.Cursor).
+    """
+    if hasattr(cursor, 'execute_returning_id'):
+        return cursor.execute_returning_id(query, vars)
+
+    # Rama SQLite / cursor estándar
+    try:
+        # SQLite 3.35+ soporta cláusula RETURNING id
+        q_returning = query.rstrip().rstrip(';') + " RETURNING id"
+        cursor.execute(q_returning, vars or ())
+        row = cursor.fetchone()
+        if row is not None:
+            return row["id"] if isinstance(row, (sqlite3.Row, dict)) else row[0]
+    except Exception:
+        pass
+
+    # Fallback para SQLite < 3.35 o si falló RETURNING
+    cursor.execute(query, vars or ())
+    return getattr(cursor, "lastrowid", None)
 
 
 class PostgresConnectionWrapper:
@@ -192,17 +267,42 @@ class PostgresConnectionWrapper:
 
 
 def get_raw_pg_connection():
-    """Obtiene una conexión directa desde el pool o abre una nueva si el pool no está disponible."""
+    """Obtiene una conexión directa desde el pool o abre una nueva si el pool no está disponible, validando que esté viva."""
     global _pg_pool
     import psycopg2
     from psycopg2.extras import DictCursor
 
-    if _pg_pool is None:
+    if _pg_pool is None or _pg_pool.closed:
         init_pg_pool()
 
     if _pg_pool:
-        raw_conn = _pg_pool.getconn()
-        return PostgresConnectionWrapper(raw_conn, pool=_pg_pool)
+        for _ in range(3):
+            raw_conn = None
+            try:
+                raw_conn = _pg_pool.getconn()
+                if raw_conn.closed != 0:
+                    try:
+                        _pg_pool.putconn(raw_conn, close=True)
+                    except Exception:
+                        pass
+                    continue
+                with raw_conn.cursor() as test_cur:
+                    test_cur.execute("SELECT 1")
+                return PostgresConnectionWrapper(raw_conn, pool=_pg_pool)
+            except (psycopg2.OperationalError, psycopg2.InterfaceError, Exception) as conn_err:
+                logger.warning(f"Conexión de PostgreSQL reciclada por inactividad: {conn_err}")
+                if raw_conn:
+                    try:
+                        _pg_pool.putconn(raw_conn, close=True)
+                    except Exception:
+                        pass
+        # Fallback a conexión directa si el pool está agotado o con errores
+        try:
+            raw_conn = psycopg2.connect(settings.DATABASE_URL, cursor_factory=DictCursor)
+            return PostgresConnectionWrapper(raw_conn, pool=None)
+        except Exception as direct_err:
+            logger.error(f"Error abriendo conexión directa PostgreSQL: {direct_err}")
+            raise
     else:
         raw_conn = psycopg2.connect(settings.DATABASE_URL, cursor_factory=DictCursor)
         return PostgresConnectionWrapper(raw_conn, pool=None)
@@ -225,3 +325,323 @@ def get_db_connection():
     conn.execute("PRAGMA busy_timeout = 30000")
     conn.execute("PRAGMA synchronous = NORMAL")
     return conn
+
+
+def init_pg_schema():
+    """Garantiza de forma idempotente que todas las tablas y columnas necesarias existan en Postgres."""
+    if not settings.IS_POSTGRES:
+        return
+        
+    schema_sql = """
+    CREATE TABLE IF NOT EXISTS empresas (
+        id SERIAL PRIMARY KEY,
+        nombre VARCHAR(255) UNIQUE NOT NULL,
+        descripcion TEXT,
+        activo BOOLEAN DEFAULT TRUE,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS ubicaciones (
+        id SERIAL PRIMARY KEY,
+        empresa_id INTEGER NOT NULL,
+        nombre VARCHAR(255) NOT NULL,
+        codigo VARCHAR(100),
+        descripcion TEXT,
+        activo BOOLEAN DEFAULT TRUE,
+        drive_folder_id VARCHAR(255),
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+        CONSTRAINT fk_ubicaciones_empresa FOREIGN KEY (empresa_id) REFERENCES empresas(id) ON DELETE CASCADE,
+        CONSTRAINT uq_empresa_ubicacion UNIQUE (empresa_id, nombre)
+    );
+
+    CREATE TABLE IF NOT EXISTS campanias (
+        id SERIAL PRIMARY KEY,
+        empresa_id INTEGER NOT NULL,
+        nombre VARCHAR(100) NOT NULL,
+        descripcion TEXT,
+        activa BOOLEAN DEFAULT TRUE,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+        CONSTRAINT fk_campanias_empresa FOREIGN KEY (empresa_id) REFERENCES empresas(id) ON DELETE CASCADE,
+        CONSTRAINT uq_empresa_campania UNIQUE (empresa_id, nombre)
+    );
+
+    CREATE TABLE IF NOT EXISTS equipos (
+        id SERIAL PRIMARY KEY,
+        ubicacion_id INTEGER NOT NULL,
+        codigo VARCHAR(100) NOT NULL,
+        nombre VARCHAR(255) NOT NULL,
+        tag VARCHAR(100),
+        material VARCHAR(100),
+        criticidad VARCHAR(50),
+        fluido VARCHAR(100),
+        presion_diseno NUMERIC(10,2),
+        temperatura_diseno NUMERIC(10,2),
+        estado_actual VARCHAR(50) DEFAULT 'PENDIENTE',
+        activo BOOLEAN DEFAULT TRUE,
+        fecha_instalacion DATE,
+        fabricante VARCHAR(255),
+        modelo VARCHAR(255),
+        drive_folder_id VARCHAR(255),
+        CONSTRAINT fk_equipos_ubicacion FOREIGN KEY (ubicacion_id) REFERENCES ubicaciones(id) ON DELETE CASCADE,
+        CONSTRAINT uq_ubicacion_codigo UNIQUE (ubicacion_id, codigo)
+    );
+
+    CREATE TABLE IF NOT EXISTS usuarios (
+        id SERIAL PRIMARY KEY,
+        username VARCHAR(100) UNIQUE NOT NULL,
+        email VARCHAR(255) UNIQUE NOT NULL,
+        password_hash VARCHAR(255) NOT NULL,
+        nombre_completo VARCHAR(255) NOT NULL,
+        rol VARCHAR(50) DEFAULT 'inspector' CHECK(rol IN ('inspector', 'supervisor', 'admin')),
+        empresa VARCHAR(255),
+        activo BOOLEAN DEFAULT TRUE,
+        ultimo_login TIMESTAMP WITH TIME ZONE,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS sesiones_activas (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        token TEXT UNIQUE NOT NULL,
+        expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+        CONSTRAINT fk_sesiones_usuario FOREIGN KEY (user_id) REFERENCES usuarios(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS auditoria (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER,
+        accion VARCHAR(100) NOT NULL,
+        tabla VARCHAR(100),
+        registro_id INTEGER,
+        detalles TEXT,
+        ip_address VARCHAR(100),
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+        CONSTRAINT fk_auditoria_usuario FOREIGN KEY (user_id) REFERENCES usuarios(id) ON DELETE SET NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS inspecciones (
+        id SERIAL PRIMARY KEY,
+        equipo_id INTEGER NOT NULL,
+        anio INTEGER,
+        estado VARCHAR(50),
+        acciones TEXT,
+        diagnostico TEXT,
+        recomendaciones TEXT,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+        reporte_generado BOOLEAN DEFAULT FALSE,
+        ruta_pdf_local TEXT,
+        ruta_pdf_drive TEXT,
+        drive_file_id VARCHAR(255),
+        fecha_generacion_reporte TIMESTAMP WITH TIME ZONE,
+        tipo_reporte VARCHAR(100),
+        numero_acta VARCHAR(100),
+        estado_generacion VARCHAR(50),
+        error_generacion TEXT,
+        metadata_historica JSONB,
+        CONSTRAINT fk_inspecciones_equipo FOREIGN KEY (equipo_id) REFERENCES equipos(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS libros (
+        id SERIAL PRIMARY KEY,
+        ubicacion_id INTEGER NOT NULL,
+        nombre_ubicacion VARCHAR(255) NOT NULL,
+        empresa_id INTEGER NOT NULL,
+        nombre_empresa VARCHAR(255) NOT NULL,
+        fecha_generacion TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+        usuario_id INTEGER NOT NULL,
+        numero_equipos INTEGER,
+        ruta_pdf_local TEXT,
+        ruta_pdf_drive TEXT,
+        drive_file_id VARCHAR(255),
+        tamanio_pdf BIGINT,
+        campania VARCHAR(100) DEFAULT 'PGP 2026',
+        resumen_estados TEXT,
+        equipos_incluidos TEXT,
+        CONSTRAINT fk_libros_ubicacion FOREIGN KEY (ubicacion_id) REFERENCES ubicaciones(id),
+        CONSTRAINT fk_libros_usuario FOREIGN KEY (usuario_id) REFERENCES usuarios(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS reportes (
+        id SERIAL PRIMARY KEY,
+        equipo_id INTEGER NOT NULL,
+        nombre_equipo VARCHAR(255) NOT NULL,
+        codigo_equipo VARCHAR(100),
+        fecha_inspeccion TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+        fecha_generacion TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+        estado_general VARCHAR(50),
+        ruta_pdf_local TEXT,
+        ruta_pdf_drive TEXT,
+        tamanio_pdf BIGINT,
+        usuario_id INTEGER,
+        resumen_diagnostico TEXT,
+        numero_acta VARCHAR(255),
+        campania VARCHAR(100) DEFAULT 'PGP 2026',
+        CONSTRAINT fk_reportes_equipo FOREIGN KEY (equipo_id) REFERENCES equipos(id) ON DELETE CASCADE,
+        CONSTRAINT fk_reportes_usuario FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON DELETE SET NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS versiones_reportes (
+        id SERIAL PRIMARY KEY,
+        tipo VARCHAR(50) NOT NULL,
+        reporte_id INTEGER NOT NULL,
+        version INTEGER NOT NULL,
+        ruta_pdf_local TEXT,
+        ruta_pdf_drive TEXT,
+        drive_file_id VARCHAR(255),
+        fecha_generacion TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+        usuario_id INTEGER,
+        notas TEXT,
+        CONSTRAINT fk_versiones_usuario FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON DELETE SET NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS reportes_versiones (
+        id SERIAL PRIMARY KEY,
+        inspeccion_id INTEGER NOT NULL,
+        version INTEGER NOT NULL,
+        ruta_pdf_local TEXT,
+        ruta_pdf_drive TEXT,
+        drive_file_id VARCHAR(255),
+        fecha_generacion TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+        usuario_id INTEGER,
+        notas TEXT,
+        CONSTRAINT fk_repvers_inspeccion FOREIGN KEY (inspeccion_id) REFERENCES inspecciones(id) ON DELETE CASCADE,
+        CONSTRAINT fk_repvers_usuario FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON DELETE SET NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS anotaciones_imagenes (
+        id SERIAL PRIMARY KEY,
+        equipo_id INTEGER NOT NULL,
+        image_id VARCHAR(255) NOT NULL,
+        annotations TEXT NOT NULL,
+        comentario TEXT,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+        CONSTRAINT fk_anotaciones_equipo FOREIGN KEY (equipo_id) REFERENCES equipos(id) ON DELETE CASCADE,
+        CONSTRAINT uq_equipo_imagen UNIQUE (equipo_id, image_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS configuracion (
+        id SERIAL PRIMARY KEY,
+        clave VARCHAR(100) UNIQUE NOT NULL,
+        valor TEXT NOT NULL,
+        tipo VARCHAR(50) DEFAULT 'string',
+        descripcion TEXT,
+        categoria VARCHAR(50),
+        editable BOOLEAN DEFAULT TRUE,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS drive_folders_cache (
+        id SERIAL PRIMARY KEY,
+        drive_id VARCHAR(255) UNIQUE NOT NULL,
+        nombre VARCHAR(255) NOT NULL,
+        parent_id VARCHAR(255),
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS aprendizaje (
+        id SERIAL PRIMARY KEY,
+        equipo VARCHAR(255),
+        ia_dijo TEXT,
+        inspector_corrigio TEXT,
+        leccion TEXT,
+        fecha DATE,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS plan_inspeccion_diaria (
+        id SERIAL PRIMARY KEY,
+        usuario_id INTEGER NOT NULL,
+        fecha DATE NOT NULL,
+        equipo_id INTEGER NOT NULL,
+        orden INTEGER NOT NULL,
+        estado VARCHAR(50) DEFAULT 'PENDIENTE' CHECK(estado IN ('PENDIENTE', 'COMPLETADO', 'OMITIDO')),
+        completado_at TIMESTAMP WITH TIME ZONE,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+        CONSTRAINT fk_itinerario_usuario FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON DELETE CASCADE,
+        CONSTRAINT fk_itinerario_equipo FOREIGN KEY (equipo_id) REFERENCES equipos(id) ON DELETE CASCADE,
+        CONSTRAINT uq_itinerario_usuario_fecha_equipo UNIQUE (usuario_id, fecha, equipo_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS libros_completos (
+        id SERIAL PRIMARY KEY,
+        campania VARCHAR(100),
+        fecha_generacion TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+        usuario_id INTEGER,
+        estado VARCHAR(50),
+        progreso INTEGER DEFAULT 0,
+        ruta_pdf_local TEXT,
+        ruta_pdf_drive TEXT,
+        drive_file_id VARCHAR(255),
+        tamanio_pdf BIGINT,
+        numero_equipos INTEGER,
+        resumen_estados TEXT,
+        filtros_aplicados TEXT,
+        error_mensaje TEXT,
+        CONSTRAINT fk_libroscomp_usuario FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON DELETE SET NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS libros_completos_versiones (
+        id SERIAL PRIMARY KEY,
+        libro_id INTEGER NOT NULL,
+        version INTEGER NOT NULL,
+        ruta_pdf_local TEXT,
+        ruta_pdf_drive TEXT,
+        drive_file_id VARCHAR(255),
+        fecha_generacion TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+        notas TEXT,
+        CONSTRAINT fk_libcompvers_libro FOREIGN KEY (libro_id) REFERENCES libros_completos(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS configuracion_reportes (
+        id SERIAL PRIMARY KEY,
+        clave VARCHAR(100) UNIQUE NOT NULL,
+        valor TEXT,
+        descripcion TEXT,
+        updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS usuarios_telegram (
+        id SERIAL PRIMARY KEY,
+        telegram_id BIGINT UNIQUE NOT NULL,
+        chat_id BIGINT NOT NULL,
+        usuario_id INTEGER,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+        CONSTRAINT fk_tele_user FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS telegram_otp (
+        id SERIAL PRIMARY KEY,
+        usuario_id INTEGER NOT NULL,
+        otp VARCHAR(10) NOT NULL,
+        expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+        CONSTRAINT fk_otp_user FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON DELETE CASCADE
+    );
+
+    -- Columnas adicionales
+    ALTER TABLE inspecciones ADD COLUMN IF NOT EXISTS error_generacion TEXT;
+    ALTER TABLE equipos ADD COLUMN IF NOT EXISTS drive_folder_id VARCHAR(255);
+    ALTER TABLE ubicaciones ADD COLUMN IF NOT EXISTS created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP;
+
+    -- Indices
+    CREATE INDEX IF NOT EXISTS idx_reportes_equipo ON reportes(equipo_id);
+    CREATE INDEX IF NOT EXISTS idx_reportes_campania ON reportes(campania);
+    CREATE INDEX IF NOT EXISTS idx_reportes_fecha ON reportes(fecha_generacion);
+    CREATE INDEX IF NOT EXISTS idx_versiones_reporte ON versiones_reportes(tipo, reporte_id);
+    CREATE INDEX IF NOT EXISTS idx_inspecciones_equipo ON inspecciones(equipo_id);
+    CREATE INDEX IF NOT EXISTS idx_drive_folders_parent_id ON drive_folders_cache(parent_id);
+    """
+    try:
+        with get_raw_pg_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(schema_sql)
+            conn.commit()
+        logger.info("Esquema de PostgreSQL verificado y sincronizado correctamente.")
+    except Exception as e:
+        logger.error(f"Error al verificar/sincronizar esquema de PostgreSQL: {e}", exc_info=True)
+

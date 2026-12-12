@@ -4,6 +4,7 @@ import logging
 import re
 import certifi
 import unicodedata
+import time
 from typing import List, Dict, Optional, Any
 
 import httplib2
@@ -43,17 +44,34 @@ def autenticar_drive() -> Optional[GoogleAuth]:
         except Exception as oauth_err:
             logger.warning(f"Error con OAuth de usuario ({oauth_err}). Probando Cuenta de Servicio...")
 
-    # 2. Si existe Service Account, usarla
+    # 2. Si existe Service Account en variable de entorno (para Render/Cloud), usarla
+    sa_env = os.getenv("SERVICE_ACCOUNT_JSON") or os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON") or os.getenv("GOOGLE_CREDENTIALS")
+    if sa_env and sa_env.strip():
+        try:
+            import json
+            from oauth2client.service_account import ServiceAccountCredentials
+            scope = ["https://www.googleapis.com/auth/drive"]
+            key_dict = json.loads(sa_env)
+            gauth = GoogleAuth()
+            gauth.auth_method = 'service'
+            gauth.credentials = ServiceAccountCredentials.from_json_keyfile_dict(key_dict, scope)
+            logger.info("Autenticado exitosamente en Google Drive usando Cuenta de Servicio desde variable de entorno.")
+            return gauth
+        except Exception as env_sa_err:
+            logger.warning(f"Error al autenticar Cuenta de Servicio desde variable de entorno: {env_sa_err}")
+
+    # 3. Si existe archivo físico de Service Account, usarlo
+    custom_sa_path = os.getenv("SERVICE_ACCOUNT_FILE") or os.getenv("SERVICE_ACCOUNT_PATH")
     service_paths = [
+        custom_sa_path,
         "service_account.json",
-        "c:\\Agente-Inspector\\service_account.json",
+        os.path.join(os.getcwd(), "service_account.json"),
         "agente-inspector-propietario-71d32fd94d89.json",
-        "c:\\Agente-Inspector\\agente-inspector-propietario-71d32fd94d89.json",
         "praxis-effort-464216-u5-b302073b59eb.json",
-        "c:\\Agente-Inspector\\praxis-effort-464216-u5-b302073b59eb.json"
+        "c:\\Agente-Inspector\\service_account.json"
     ]
     for sp in service_paths:
-        if os.path.exists(sp):
+        if sp and os.path.exists(sp):
             try:
                 from oauth2client.service_account import ServiceAccountCredentials
                 scope = ["https://www.googleapis.com/auth/drive"]
@@ -177,11 +195,95 @@ def listar_archivos(carpeta_id: str) -> list:
         
     try:
         query = f"'{carpeta_id}' in parents and mimeType!='application/vnd.google-apps.folder' and trashed=false"
-        file_list = drive.ListFile({'q': query}).GetList()
-        return [{"id": file['id'], "title": file['title'], "mimeType": file['mimeType'], "fileSize": int(file.get('fileSize', 0)), "thumbnailLink": file.get('thumbnailLink', '')} for file in file_list]
+        file_list = drive.ListFile({
+            'q': query,
+            'supportsAllDrives': True,
+            'includeItemsFromAllDrives': True
+        }).GetList()
+        resultado = []
+        for file in file_list:
+            f_id = file['id']
+            mime = file.get('mimeType', '')
+            # Los accesos directos a archivos se resuelven al archivo real: el ID del
+            # acceso directo no sirve para abrir ni descargar el documento.
+            if mime == 'application/vnd.google-apps.shortcut':
+                detalles = file.get('shortcutDetails', {}) or {}
+                if detalles.get('targetMimeType') == 'application/vnd.google-apps.folder':
+                    continue
+                f_id = detalles.get('targetId', f_id)
+                mime = detalles.get('targetMimeType', mime)
+            resultado.append({
+                "id": f_id,
+                "title": file['title'],
+                "mimeType": mime,
+                "fileSize": int(file.get('fileSize', 0) or 0),
+                "thumbnailLink": file.get('thumbnailLink', ''),
+                "webViewLink": f"https://drive.google.com/file/d/{f_id}/view",
+            })
+        return resultado
     except Exception as e:
         logger.error(f"Error listando archivos en {carpeta_id}: {e}")
         return []
+
+# Exportación de documentos nativos de Google (no tienen contenido binario descargable)
+_EXPORTACION_GOOGLE = {
+    "application/vnd.google-apps.document": "application/pdf",
+    "application/vnd.google-apps.spreadsheet": "application/pdf",
+    "application/vnd.google-apps.presentation": "application/pdf",
+    "application/vnd.google-apps.drawing": "application/pdf",
+}
+
+# Tipos que el navegador puede mostrar en línea; el resto se descarga
+_MIME_EN_LINEA = ("application/pdf", "image/jpeg", "image/png", "image/gif", "image/webp", "text/plain")
+
+def descargar_archivo(file_id: str) -> Optional[Dict[str, Any]]:
+    """
+    Descarga un archivo de Drive tal cual (sin optimizar) usando la cuenta de servicio,
+    para que cualquier usuario de la app pueda abrir planos y documentos aunque su
+    cuenta de Google no tenga acceso a la carpeta. Resuelve accesos directos y exporta
+    a PDF los documentos nativos de Google. Devuelve {contenido, mime_type, nombre, en_linea}
+    o None si no se pudo obtener.
+    """
+    drive = get_drive_instance()
+    if not drive:
+        logger.error(f"No hay conexión a Drive para descargar el archivo {file_id}")
+        return None
+
+    try:
+        archivo = drive.CreateFile({'id': file_id})
+        archivo.FetchMetadata(fields='id,title,mimeType,shortcutDetails,downloadUrl,exportLinks')
+        mime = archivo.get('mimeType', '')
+        if mime == 'application/vnd.google-apps.shortcut':
+            destino = (archivo.get('shortcutDetails') or {}).get('targetId')
+            if not destino:
+                return None
+            archivo = drive.CreateFile({'id': destino})
+            archivo.FetchMetadata(fields='id,title,mimeType,downloadUrl,exportLinks')
+            mime = archivo.get('mimeType', '')
+
+        nombre = archivo.get('title') or file_id
+        mime_export = _EXPORTACION_GOOGLE.get(mime)
+        if mime_export:
+            archivo.FetchContent(mimetype=mime_export)
+            mime = mime_export
+            if not nombre.lower().endswith('.pdf'):
+                nombre = f"{nombre}.pdf"
+        elif mime.startswith('application/vnd.google-apps.'):
+            logger.error(f"Tipo nativo de Google no exportable: {mime} ({file_id})")
+            return None
+        else:
+            archivo.FetchContent()
+
+        contenido = archivo.content.getvalue() if archivo.content else b""
+        return {
+            "contenido": contenido,
+            "mime_type": mime or "application/octet-stream",
+            "nombre": nombre,
+            "en_linea": mime in _MIME_EN_LINEA,
+        }
+    except Exception as e:
+        logger.error(f"Error descargando archivo {file_id}: {e}")
+        return None
 
 def generar_imagen_mock(file_id: str = "mock_img") -> bytes:
     try:
@@ -201,11 +303,43 @@ def generar_imagen_mock(file_id: str = "mock_img") -> bytes:
         # Minimal 1x1 valid JPEG fallback
         return b'\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x01\x00`\x00`\x00\x00\xff\xdb\x00C\x00\x08\x06\x06\x07\x06\x05\x08\x07\x07\x07\t\t\x08\n\x0c\x14\r\x0c\x0b\x0b\x0c\x19\x12\x13\x0f\x14\x1d\x1a\x1f\x1e\x1d\x1a\x1c\x1c $.\' \",#\x1c\x1c(7),01444\x1f\'9=82<.342\xff\xc0\x00\x0b\x08\x00\x01\x00\x01\x01\x01\x11\x00\xff\xc4\x00\x1f\x00\x00\x01\x05\x01\x01\x01\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x01\x02\x03\x04\x05\x06\x07\x08\t\n\x0b\xff\xda\x00\x08\x01\x01\x00\x00?\x00\xbf\x00\xff\xd9'
 
-def descargar_imagen(file_id: str) -> bytes:
+IMAGE_CACHE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "data", "cache_drive_images")
+os.makedirs(IMAGE_CACHE_DIR, exist_ok=True)
+
+def descargar_imagen(file_id: str, max_dim: Optional[int] = 1280, calidad: int = 80, original: bool = False) -> bytes:
     if file_id.startswith("mock_"):
         return generar_imagen_mock(file_id)
 
-    tmp_name = f"{file_id}.tmp"
+    # Cache en disco: {file_id}_orig.jpg para original, o {file_id}_{max_dim}_{calidad}.jpg para optimizada
+    cache_filename = f"{file_id}_orig.jpg" if original else f"{file_id}_{max_dim or 1280}_{calidad}.jpg"
+    cache_path = os.path.join(IMAGE_CACHE_DIR, cache_filename)
+
+    if os.path.exists(cache_path) and os.path.getsize(cache_path) > 0:
+        try:
+            with open(cache_path, "rb") as f:
+                return f.read()
+        except Exception as read_err:
+            logger.warning(f"Error leyendo imagen en caché {cache_path}: {read_err}")
+
+    # Si se pide una versión más chica y ya hay en disco una más grande, reducir desde ahí
+    # sin volver a descargar de Drive.
+    if not original and max_dim and max_dim < 1280:
+        for base in (f"{file_id}_1280_80.jpg", f"{file_id}_orig.jpg"):
+            base_path = os.path.join(IMAGE_CACHE_DIR, base)
+            if os.path.exists(base_path) and os.path.getsize(base_path) > 0:
+                try:
+                    from app.utils.image_utils import optimizar_imagen_bytes
+                    with open(base_path, "rb") as f_base:
+                        reducida = optimizar_imagen_bytes(f_base.read(), max_dimension=max_dim, calidad=calidad)
+                    if reducida:
+                        with open(cache_path, "wb") as f_cache:
+                            f_cache.write(reducida)
+                        return reducida
+                except Exception as red_err:
+                    logger.warning(f"No se pudo reducir {base_path}: {red_err}")
+                break
+
+    tmp_name = os.path.join(IMAGE_CACHE_DIR, f"{file_id}.tmp")
     try:
         drive = get_drive_instance()
         if not drive:
@@ -214,22 +348,23 @@ def descargar_imagen(file_id: str) -> bytes:
         file = drive.CreateFile({'id': file_id})
         file.GetContentFile(tmp_name)
         
-        from PIL import Image, ImageOps
-        
         with open(tmp_name, "rb") as f:
             raw_bytes = f.read()
-            
+
+        if original:
+            processed_bytes = raw_bytes
+        else:
+            from app.utils.image_utils import optimizar_imagen_bytes
+            processed_bytes = optimizar_imagen_bytes(raw_bytes, max_dimension=max_dim, calidad=calidad)
+
+        # Guardar en disco para servir en < 15ms en subsiguientes peticiones
         try:
-            with Image.open(io.BytesIO(raw_bytes)) as img:
-                img = ImageOps.exif_transpose(img)
-                out_buffer = io.BytesIO()
-                img.save(out_buffer, format=img.format or "JPEG")
-                content = out_buffer.getvalue()
-        except Exception as img_err:
-            logger.warning(f"No se pudo rotar la imagen {file_id}, usando bytes originales: {img_err}")
-            content = raw_bytes
-                
-        return content
+            with open(cache_path, "wb") as f_cache:
+                f_cache.write(processed_bytes)
+        except Exception as cache_write_err:
+            logger.warning(f"No se pudo escribir en caché {cache_path}: {cache_write_err}")
+
+        return processed_bytes
     except Exception as e:
         logger.error(f"Error descargando imagen {file_id}: {e}")
         return generar_imagen_mock(file_id)
@@ -250,6 +385,11 @@ def subir_archivo(ruta_local: str, nombre: str, carpeta_id: str) -> dict:
         file.SetContentFile(ruta_local)
         file.Upload(param={'supportsAllDrives': True})
         logger.info(f"Archivo {nombre} subido exitosamente a carpeta Drive {carpeta_id} (ID: {file['id']})")
+        # Mantener al día el índice que lee la ficha de equipo (sin volver a consultar Drive)
+        import mimetypes
+        mime = file.get('mimeType') or mimetypes.guess_type(nombre)[0] or ""
+        tamanio = os.path.getsize(ruta_local) if os.path.exists(ruta_local) else 0
+        registrar_archivo_en_indice(file['id'], file['title'], mime, carpeta_id, tamanio)
         return {"id": file['id'], "title": file['title']}
     except Exception as e:
         logger.error(f"Error subiendo archivo {nombre} a carpeta Drive {carpeta_id}: {e}")
@@ -282,8 +422,12 @@ def obtener_o_crear_carpeta_drive(nombre: str, parent_id: str = "root") -> str:
             from app.services.db_service import get_db_connection
             with get_db_connection() as conn:
                 conn.execute("""
-                    INSERT OR REPLACE INTO drive_folders_cache (drive_id, nombre, parent_id, updated_at)
+                    INSERT INTO drive_folders_cache (drive_id, nombre, parent_id, updated_at)
                     VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                    ON CONFLICT (drive_id) DO UPDATE SET
+                        nombre = EXCLUDED.nombre,
+                        parent_id = EXCLUDED.parent_id,
+                        updated_at = CURRENT_TIMESTAMP
                 """, (folder_id, nombre, parent_id))
                 conn.commit()
         except Exception as cache_err:
@@ -307,8 +451,12 @@ def obtener_o_crear_carpeta_drive(nombre: str, parent_id: str = "root") -> str:
             from app.services.db_service import get_db_connection
             with get_db_connection() as conn:
                 conn.execute("""
-                    INSERT OR REPLACE INTO drive_folders_cache (drive_id, nombre, parent_id, updated_at)
+                    INSERT INTO drive_folders_cache (drive_id, nombre, parent_id, updated_at)
                     VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                    ON CONFLICT (drive_id) DO UPDATE SET
+                        nombre = EXCLUDED.nombre,
+                        parent_id = EXCLUDED.parent_id,
+                        updated_at = CURRENT_TIMESTAMP
                 """, (folder_id, nombre, parent_id))
                 conn.commit()
         except Exception as cache_err:
@@ -368,8 +516,12 @@ def indexar_todas_las_carpetas_drive(db_conn, task_id: str = None, progress_stor
             parent_id = f['parents'][0]['id'] if f.get('parents') else None
             
             cursor.execute("""
-                INSERT OR REPLACE INTO drive_folders_cache (drive_id, nombre, parent_id, updated_at)
+                INSERT INTO drive_folders_cache (drive_id, nombre, parent_id, updated_at)
                 VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT (drive_id) DO UPDATE SET
+                    nombre = EXCLUDED.nombre,
+                    parent_id = EXCLUDED.parent_id,
+                    updated_at = CURRENT_TIMESTAMP
             """, (drive_id, title, parent_id))
             
             # Actualizar progreso cada 100 carpetas
@@ -416,7 +568,7 @@ def obtener_carpeta_drive_directa_equipo(equipo_id: int = None, codigo: str = No
                 cursor.execute("SELECT id, codigo, nombre, drive_folder_id FROM equipos WHERE codigo = ?", (codigo,))
                 row = cursor.fetchone()
             
-            if row and row['drive_folder_id']:
+            if row and row['drive_folder_id'] and not str(row['drive_folder_id']).startswith("auto_loc_folder_"):
                 df_id = row['drive_folder_id']
                 cursor.execute("SELECT nombre FROM drive_folders_cache WHERE drive_id = ?", (df_id,))
                 cache_row = cursor.fetchone()
@@ -431,11 +583,34 @@ def obtener_carpeta_drive_directa_equipo(equipo_id: int = None, codigo: str = No
         logger.warning(f"Error consultando carpeta directa de equipo en BD: {e}")
     return None
 
-def sugerir_carpetas(codigo: str, nombre: str, carpeta_id: str) -> list:
+def sugerir_carpetas(codigo: str, nombre: str, carpeta_id: str, equipo_id: int = None) -> list:
     # 0. Intentar vínculo directo registrado en BD para el equipo
-    direct_match = obtener_carpeta_drive_directa_equipo(codigo=codigo, nombre=nombre)
+    direct_match = obtener_carpeta_drive_directa_equipo(equipo_id=equipo_id, codigo=codigo, nombre=nombre)
     if direct_match:
         return [direct_match]
+
+    # Si el equipo todavía no tiene carpeta vinculada, limitar la búsqueda a su ubicación.
+    # Sin este paso, buscar desde la raíz compara equipos de áreas distintas.
+    if equipo_id:
+        try:
+            from app.services.db_service import get_db_connection
+            with get_db_connection() as conn:
+                row = conn.execute("""
+                    SELECT u.id, u.nombre, u.drive_folder_id
+                    FROM equipos e
+                    JOIN ubicaciones u ON u.id = e.ubicacion_id
+                    WHERE e.id = ?
+                """, (equipo_id,)).fetchone()
+                ubicacion = dict(row) if row else None
+            if ubicacion:
+                carpeta_id = ubicacion.get("drive_folder_id")
+                if not carpeta_id or str(carpeta_id).startswith("auto_loc_folder_"):
+                    carpeta_id = buscar_carpeta_area_por_nombre(ubicacion["nombre"], ubicacion["id"])
+                if not carpeta_id:
+                    return []
+        except Exception as db_err:
+            logger.warning(f"Error resolviendo ubicación del equipo {equipo_id}: {db_err}")
+            return []
 
     drive = get_drive_instance()
 
@@ -495,12 +670,8 @@ def sugerir_carpetas(codigo: str, nombre: str, carpeta_id: str) -> list:
             clean_words_norm = [clean_word(w) for w in clean_words]
             sugeridas_raw = []
 
-            # Si se especificó una carpeta de área padre (carpeta_id), filtrar candidatos ÚNICAMENTE a hijos de esa área
-            candidate_rows = cache_rows
-            if carpeta_id and carpeta_id != "root":
-                direct_children = [r for r in cache_rows if r.get("parent_id") == carpeta_id]
-                if direct_children:
-                    candidate_rows = direct_children
+            # Buscar solo carpetas hijas del área solicitada. Nunca expandir a toda la caché.
+            candidate_rows = [r for r in cache_rows if r.get("parent_id") == carpeta_id] if carpeta_id and carpeta_id != "root" else cache_rows
 
             if clean_words_norm:
                 for r in candidate_rows:
@@ -509,9 +680,13 @@ def sugerir_carpetas(codigo: str, nombre: str, carpeta_id: str) -> list:
                     if any(w in title_norm for w in clean_words_norm):
                         sugeridas_raw.append(r)
 
-            if not sugeridas_raw and carpeta_id:
-                # Fallback: listar hijos directos en caché de esa área
-                sugeridas_raw = [r for r in cache_rows if r["parent_id"] == carpeta_id]
+            if not sugeridas_raw and carpeta_id and carpeta_id != "root" and drive:
+                # La caché puede estar incompleta; consultar solo hijos directos en Drive.
+                direct_children = listar_carpetas(carpeta_id)
+                for child in direct_children:
+                    title_norm = clean_word(remover_prefijo_secuencia(child["title"]))
+                    if any(word in title_norm for word in clean_words_norm):
+                        sugeridas_raw.append(child)
         else:
             # No hay cache: intentar con la API de Drive en tiempo real (solo si está disponible)
             if not drive:
@@ -521,10 +696,12 @@ def sugerir_carpetas(codigo: str, nombre: str, carpeta_id: str) -> list:
                 carpetas = listar_carpetas(carpeta_id)
                 return carpetas[:5]
 
-            query_parts = [f"title contains '{w}'" for w in clean_words[:5]]
-            query = "mimeType='application/vnd.google-apps.folder' and (" + " or ".join(query_parts) + ") and trashed=false"
-            file_list = drive.ListFile({'q': query}).GetList()
-            sugeridas_raw = [{"id": file['id'], "title": file['title']} for file in file_list]
+            # listar_carpetas respeta el padre y evita coincidencias globales en otras ubicaciones.
+            direct_children = listar_carpetas(carpeta_id)
+            sugeridas_raw = [
+                child for child in direct_children
+                if any(clean_word(word) in clean_word(remover_prefijo_secuencia(child["title"])) for word in clean_words)
+            ]
 
 
         results = []
@@ -610,30 +787,33 @@ def obtener_siguiente_secuencia(parent_id: str) -> int:
                 max_seq = num
     return max_seq + 1
 
-def buscar_carpeta_area_por_nombre(ubicacion_nombre: str) -> Optional[str]:
+def buscar_carpeta_area_por_nombre(ubicacion_nombre: str, ubicacion_id: int = None) -> Optional[str]:
     try:
-        busqueda_norm = _normalizar_texto(ubicacion_nombre)
-        palabras_busqueda = [w for w in re.split(r'\W+', busqueda_norm) if len(w) >= 3]
-        if not palabras_busqueda:
-            palabras_busqueda = [busqueda_norm]
-            
-        # 1. Intentar consultar en el caché local primero para hallar la carpeta de Área
-        try:
+        # 1. El vínculo explícito de la ubicación en la BD es la fuente más confiable.
+        if ubicacion_id is not None:
             from app.services.db_service import get_db_connection
             with get_db_connection() as conn:
                 cursor = conn.cursor()
-                cursor.execute("SELECT drive_id, nombre FROM drive_folders_cache")
+                cursor.execute("SELECT drive_folder_id FROM ubicaciones WHERE id = ?", (ubicacion_id,))
+                linked = cursor.fetchone()
+                if linked and linked[0] and not str(linked[0]).startswith("auto_loc_folder_"):
+                    return linked[0]
+
+        # 2. Sin vínculo explícito, aceptar solo una coincidencia exacta entre hijas de la raíz.
+        try:
+            from app.services.db_service import get_db_connection
+            with get_db_connection() as conn:
+                root_folder_id = get_config_value_db("drive_folder_id") or "root"
+                cursor = conn.cursor()
+                cursor.execute("SELECT drive_id, nombre FROM drive_folders_cache WHERE parent_id = ?", (root_folder_id,))
                 cache_folders = cursor.fetchall()
-                mejor_match = None
-                mejor_score = 0
-                for fid, fname in cache_folders:
-                    fname_norm = _normalizar_texto(fname)
-                    score = sum(1 for p in palabras_busqueda if p in fname_norm)
-                    if score > mejor_score:
-                        mejor_score = score
-                        mejor_match = fid
-                if mejor_match and mejor_score >= 1:
-                    return mejor_match
+                buscado = _normalizar_texto(ubicacion_nombre)
+                matches = [fid for fid, fname in cache_folders if _normalizar_texto(remover_prefijo_secuencia(fname)) == buscado]
+                if len(set(matches)) == 1:
+                    return matches[0]
+                if len(set(matches)) > 1:
+                    logger.warning(f"Ubicación ambigua en caché de Drive: {ubicacion_nombre}")
+                    return None
         except Exception as cache_err:
             logger.warning(f"Error buscando área en cache: {cache_err}")
 
@@ -645,21 +825,9 @@ def buscar_carpeta_area_por_nombre(ubicacion_nombre: str) -> Optional[str]:
         if not folders:
             return None
             
-        mejor_match = None
-        mejor_score = 0
-        
-        for f in folders:
-            title_without_prefix = remover_prefijo_secuencia(f['title'])
-            folder_title_norm = _normalizar_texto(title_without_prefix)
-            score = 0
-            for palabra in palabras_busqueda:
-                if palabra in folder_title_norm:
-                    score += 1
-            if score > mejor_score:
-                mejor_score = score
-                mejor_match = f['id']
-                
-        return mejor_match
+        buscado = _normalizar_texto(ubicacion_nombre)
+        matches = [f['id'] for f in folders if _normalizar_texto(remover_prefijo_secuencia(f['title'])) == buscado]
+        return matches[0] if len(matches) == 1 else None
     except Exception as e:
         logger.error(f"Error buscando carpeta de área para {ubicacion_nombre}: {e}")
         return None
@@ -738,8 +906,12 @@ def crear_estructura_equipo(parent_id: str, nombre_equipo: str, campanias: List[
             with get_db_connection() as conn:
                 for d_id, name, p_id in created_folders:
                     conn.execute("""
-                        INSERT OR REPLACE INTO drive_folders_cache (drive_id, nombre, parent_id, updated_at)
+                        INSERT INTO drive_folders_cache (drive_id, nombre, parent_id, updated_at)
                         VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                        ON CONFLICT (drive_id) DO UPDATE SET
+                            nombre = EXCLUDED.nombre,
+                            parent_id = EXCLUDED.parent_id,
+                            updated_at = CURRENT_TIMESTAMP
                     """, (d_id, name, p_id))
                 conn.commit()
         except Exception as cache_err:
@@ -759,7 +931,7 @@ def crear_campania_en_equipos_de_empresa(empresa_id: int, campania_nombre: str, 
         
         with get_db_connection() as conn:
             cursor = conn.execute("""
-                SELECT e.id, e.codigo, e.nombre, u.nombre as area_nombre 
+                SELECT e.id, e.codigo, e.nombre, u.id as ubicacion_id, u.nombre as area_nombre
                 FROM equipos e
                 JOIN ubicaciones u ON e.ubicacion_id = u.id
                 WHERE u.empresa_id = ? AND e.activo = 1
@@ -800,7 +972,7 @@ def crear_campania_en_equipos_de_empresa(empresa_id: int, campania_nombre: str, 
             try:
                 area_nombre = eq['area_nombre']
                 if area_nombre not in areas_cache:
-                    area_folder_id = buscar_carpeta_area_por_nombre(area_nombre)
+                    area_folder_id = buscar_carpeta_area_por_nombre(area_nombre, eq.get("ubicacion_id"))
                     areas_cache[area_nombre] = area_folder_id
                 else:
                     area_folder_id = areas_cache[area_nombre]
@@ -913,8 +1085,12 @@ def crear_campania_en_equipos_de_empresa(empresa_id: int, campania_nombre: str, 
                     with get_db_connection() as conn:
                         for d_id, name, p_id in created_folders_batch:
                             conn.execute("""
-                                INSERT OR REPLACE INTO drive_folders_cache (drive_id, nombre, parent_id, updated_at)
+                                INSERT INTO drive_folders_cache (drive_id, nombre, parent_id, updated_at)
                                 VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                                ON CONFLICT (drive_id) DO UPDATE SET
+                                    nombre = EXCLUDED.nombre,
+                                    parent_id = EXCLUDED.parent_id,
+                                    updated_at = CURRENT_TIMESTAMP
                             """, (d_id, name, p_id))
                         conn.commit()
                 except Exception as cache_err:
@@ -951,4 +1127,770 @@ def crear_campania_en_equipos_de_empresa(empresa_id: int, campania_nombre: str, 
         logger.error(f"Error general en la pre-replicación: {e}", exc_info=True)
         if task_id and progress_store is not None:
             progress_store[task_id] = {"status": "failed", "progress": 100, "error": str(e), "mensaje": f"Error general: {str(e)}"}
+
+
+# ---------------------------------------------------------------------------
+# Listado por lotes de Drive (una consulta para muchas carpetas a la vez)
+# ---------------------------------------------------------------------------
+# Antes, la ficha recorría el árbol del equipo carpeta por carpeta: 2 llamadas a
+# Drive por carpeta, en serie (20-30 idas y vueltas de ~300 ms). Ahora se listan
+# los hijos de TODAS las carpetas de un mismo nivel en una sola consulta
+# ("'a' in parents or 'b' in parents ..."), con lo que el árbol completo sale en
+# ~5 llamadas sin importar cuántas subcarpetas tenga.
+
+_CAMPOS_LISTADO_LOTE = (
+    "nextPageToken,"
+    "items(id,title,mimeType,fileSize,thumbnailLink,parents(id),"
+    "shortcutDetails(targetId,targetMimeType))"
+)
+_PADRES_POR_CONSULTA = 40
+_MIME_CARPETA = "application/vnd.google-apps.folder"
+_MIME_ACCESO_DIRECTO = "application/vnd.google-apps.shortcut"
+
+
+def _listar_hijos_lote(drive, parent_ids: List[str]) -> Dict[str, Dict[str, list]]:
+    """
+    Lista carpetas y archivos hijos de varias carpetas con una consulta por bloque.
+    Devuelve {parent_id: {"carpetas": [{id, title}], "archivos": [formato listar_archivos]}}.
+    Los accesos directos se resuelven a su destino, igual que listar_carpetas/listar_archivos.
+    """
+    resultado = {pid: {"carpetas": [], "archivos": []} for pid in parent_ids}
+    vistos = {pid: set() for pid in parent_ids}
+
+    for i in range(0, len(parent_ids), _PADRES_POR_CONSULTA):
+        bloque = parent_ids[i:i + _PADRES_POR_CONSULTA]
+        condicion = " or ".join(f"'{pid}' in parents" for pid in bloque)
+        items = drive.ListFile({
+            'q': f"({condicion}) and trashed=false",
+            'supportsAllDrives': True,
+            'includeItemsFromAllDrives': True,
+            'orderBy': 'title',
+            'fields': _CAMPOS_LISTADO_LOTE,
+        }).GetList()
+
+        for item in items:
+            f_id = item['id']
+            mime = item.get('mimeType', '')
+            if mime == _MIME_ACCESO_DIRECTO:
+                detalles = item.get('shortcutDetails', {}) or {}
+                f_id = detalles.get('targetId', f_id)
+                mime = detalles.get('targetMimeType', mime)
+
+            padres = [p.get('id') for p in (item.get('parents') or [])]
+            for pid in padres:
+                if pid not in resultado or f_id in vistos[pid]:
+                    continue
+                vistos[pid].add(f_id)
+                if mime == _MIME_CARPETA:
+                    resultado[pid]["carpetas"].append({"id": f_id, "title": item['title']})
+                else:
+                    resultado[pid]["archivos"].append({
+                        "id": f_id,
+                        "title": item['title'],
+                        "mimeType": mime,
+                        "fileSize": int(item.get('fileSize', 0) or 0),
+                        "thumbnailLink": item.get('thumbnailLink', ''),
+                        "webViewLink": f"https://drive.google.com/file/d/{f_id}/view",
+                    })
+    return resultado
+
+
+def _construir_arbol_drive(drive, raices: List[str], profundidad: int, estricto: bool = False) -> Dict[str, Dict[str, list]]:
+    """
+    Recorre el árbol de Drive en anchura desde las carpetas raíz, un nivel por consulta,
+    hasta `profundidad` niveles listados. Si Drive falla, devuelve lo obtenido hasta ahí
+    (las carpetas faltantes se consultan en vivo con listar_carpetas/listar_archivos).
+    """
+    arbol: Dict[str, Dict[str, list]] = {}
+    nivel = list(dict.fromkeys(r for r in raices if r))
+    try:
+        for _ in range(profundidad):
+            pendientes = [c for c in nivel if c not in arbol]
+            if not pendientes:
+                break
+            arbol.update(_listar_hijos_lote(drive, pendientes))
+            nivel = [sc["id"] for c in pendientes for sc in arbol[c]["carpetas"]]
+    except Exception as e:
+        logger.error(f"Error listando árbol de Drive por lotes: {e}")
+        if estricto:
+            raise
+    return arbol
+
+
+def _hijos_carpetas(folder_id: str, arbol: Optional[Dict[str, Dict[str, list]]]) -> list:
+    if arbol is not None and folder_id in arbol:
+        return arbol[folder_id]["carpetas"]
+    return listar_carpetas(folder_id)
+
+
+def _hijos_archivos(folder_id: str, arbol: Optional[Dict[str, Dict[str, list]]]) -> list:
+    if arbol is not None and folder_id in arbol:
+        return arbol[folder_id]["archivos"]
+    return listar_archivos(folder_id)
+
+
+# ---------------------------------------------------------------------------
+# Índice en base de datos del árbol de Drive de cada equipo
+# ---------------------------------------------------------------------------
+# La ficha NO consulta Drive: lee de `drive_arbol_equipo` todas las carpetas y
+# archivos (IDs, nombres, tipo) del equipo. Drive solo se recorre al indexar:
+#   - la primera vez que se abre un equipo que no está indexado,
+#   - con ?refrescar=true (botón "Actualizar desde Drive"),
+#   - en la sincronización general (/api/drive/sincronizar).
+# Las fotos subidas desde la app se agregan al índice al momento.
+
+_PROFUNDIDAD_INDICE = 5  # raíz + 4 niveles: cubre campaña/sub-tramo/3 niveles de recorrido
+
+
+def _crear_tablas_indice(cursor) -> None:
+    """Crea (idempotente) las tablas del índice. Sintaxis válida en SQLite y PostgreSQL."""
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS drive_arbol_equipo (
+            equipo_id INTEGER NOT NULL,
+            parent_id VARCHAR(255) NOT NULL,
+            drive_id VARCHAR(255) NOT NULL,
+            nombre TEXT NOT NULL,
+            mime_type VARCHAR(255),
+            file_size BIGINT DEFAULT 0,
+            es_carpeta BOOLEAN NOT NULL DEFAULT FALSE
+        )
+    """)
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_drive_arbol_equipo ON drive_arbol_equipo(equipo_id)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_drive_arbol_drive_id ON drive_arbol_equipo(drive_id)")
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS drive_indice_equipos (
+            equipo_id INTEGER PRIMARY KEY,
+            folder_id VARCHAR(255),
+            total_items INTEGER DEFAULT 0,
+            indexado_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+
+
+_tablas_indice_listas = False
+
+
+def _asegurar_tablas_indice(conn) -> None:
+    global _tablas_indice_listas
+    if _tablas_indice_listas:
+        return
+    try:
+        cursor = conn.cursor()
+        _crear_tablas_indice(cursor)
+        conn.commit()
+        _tablas_indice_listas = True
+    except Exception as e:
+        logger.error(f"No se pudieron crear las tablas del índice de Drive: {e}")
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+
+
+def _cargar_arbol_db(conn, equipo_id: int, folder_id: str) -> Optional[Dict[str, Dict[str, list]]]:
+    """Arma el árbol del equipo desde la base. None si el equipo no está indexado (o cambió de carpeta)."""
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT folder_id FROM drive_indice_equipos WHERE equipo_id = ?", (equipo_id,))
+        marca = cursor.fetchone()
+        if not marca or marca[0] != folder_id:
+            return None
+        cursor.execute("""
+            SELECT parent_id, drive_id, nombre, mime_type, file_size, es_carpeta
+            FROM drive_arbol_equipo WHERE equipo_id = ?
+            ORDER BY nombre
+        """, (equipo_id,))
+        filas = cursor.fetchall()
+    except Exception as e:
+        logger.error(f"Error leyendo índice de Drive del equipo {equipo_id}: {e}")
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return None
+
+    arbol: Dict[str, Dict[str, list]] = {folder_id: {"carpetas": [], "archivos": []}}
+    vistos = set()  # evita duplicados si dos indexaciones del mismo equipo se cruzaron
+    for parent_id, drive_id, nombre, mime, size, es_carpeta in (tuple(f) for f in filas):
+        if (parent_id, drive_id) in vistos:
+            continue
+        vistos.add((parent_id, drive_id))
+        if bool(es_carpeta):
+            # Una carpeta indexada siempre tiene su listado (aunque esté vacía)
+            arbol.setdefault(drive_id, {"carpetas": [], "archivos": []})
+        nodo = arbol.setdefault(parent_id, {"carpetas": [], "archivos": []})
+        if bool(es_carpeta):
+            nodo["carpetas"].append({"id": drive_id, "title": nombre})
+        else:
+            nodo["archivos"].append({
+                "id": drive_id,
+                "title": nombre,
+                "mimeType": mime or "",
+                "fileSize": int(size or 0),
+                # Los thumbnailLink de Drive vencen: el frontend usa /drive/imagen?thumb=true
+                "thumbnailLink": "",
+                "webViewLink": f"https://drive.google.com/file/d/{drive_id}/view",
+            })
+    return arbol
+
+
+def _guardar_arbol_db(conn, equipo_id: int, folder_id: str, arbol: Dict[str, Dict[str, list]]) -> None:
+    """Reemplaza el índice del equipo con el árbol recién leído de Drive."""
+    filas = []
+    for parent_id, hijos in arbol.items():
+        for c in hijos["carpetas"]:
+            filas.append((equipo_id, parent_id, c["id"], c["title"], _MIME_CARPETA, 0, True))
+        for a in hijos["archivos"]:
+            filas.append((equipo_id, parent_id, a["id"], a["title"], a.get("mimeType", ""), int(a.get("fileSize", 0) or 0), False))
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM drive_arbol_equipo WHERE equipo_id = ?", (equipo_id,))
+    if filas:
+        cursor.executemany("""
+            INSERT INTO drive_arbol_equipo (equipo_id, parent_id, drive_id, nombre, mime_type, file_size, es_carpeta)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, filas)
+    cursor.execute("DELETE FROM drive_indice_equipos WHERE equipo_id = ?", (equipo_id,))
+    cursor.execute("""
+        INSERT INTO drive_indice_equipos (equipo_id, folder_id, total_items, indexado_at)
+        VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+    """, (equipo_id, folder_id, len(filas)))
+    conn.commit()
+
+
+def indexar_arbol_equipo(conn, equipo_id: int, folder_id: str) -> Optional[Dict[str, Dict[str, list]]]:
+    """Recorre Drive por lotes desde la carpeta del equipo y guarda el índice. None si Drive no está disponible o falla."""
+    drive = get_drive_instance()
+    if not drive or not folder_id:
+        return None
+    try:
+        arbol = _construir_arbol_drive(drive, [folder_id], profundidad=_PROFUNDIDAD_INDICE, estricto=True)
+    except Exception:
+        return None
+    _asegurar_tablas_indice(conn)
+    nuevos = sum(len(n["carpetas"]) + len(n["archivos"]) for n in arbol.values())
+    if nuevos == 0:
+        # Protección contra pérdida de información: si Drive devuelve la carpeta vacía (ej. permisos
+        # revocados o carpeta movida) y antes había contenido, se conserva el índice anterior.
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT total_items FROM drive_indice_equipos WHERE equipo_id = ? AND folder_id = ?", (equipo_id, folder_id))
+            previo = cursor.fetchone()
+            if previo and (previo[0] or 0) > 0:
+                logger.warning(f"Drive devolvió vacía la carpeta del equipo {equipo_id} y el índice tenía {previo[0]} elementos: se conserva el índice anterior.")
+                return _cargar_arbol_db(conn, equipo_id, folder_id)
+        except Exception as e:
+            logger.error(f"Error verificando índice previo del equipo {equipo_id}: {e}")
+    try:
+        _guardar_arbol_db(conn, equipo_id, folder_id, arbol)
+    except Exception as e:
+        logger.error(f"Error guardando índice de Drive del equipo {equipo_id}: {e}")
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+    return arbol
+
+
+def _equipos_con_carpeta(cursor, carpeta_id: str) -> List[int]:
+    """Equipos indexados cuyo árbol contiene la carpeta (como subcarpeta o como raíz)."""
+    cursor.execute("""
+        SELECT DISTINCT equipo_id FROM drive_arbol_equipo WHERE drive_id = ? AND es_carpeta = ?
+        UNION
+        SELECT equipo_id FROM drive_indice_equipos WHERE folder_id = ?
+    """, (carpeta_id, True, carpeta_id))
+    return [r[0] for r in cursor.fetchall()]
+
+
+def registrar_archivo_en_indice(drive_id: str, nombre: str, mime_type: str, parent_id: str, file_size: int = 0) -> None:
+    """
+    Agrega al índice un archivo subido desde la app, en cada equipo cuyo árbol contiene la carpeta.
+    Si la carpeta es nueva (ej. recién creada por la app), sube por drive_folders_cache hasta una
+    carpeta indexada y agrega también las carpetas intermedias.
+    """
+    if not drive_id or not parent_id:
+        return
+    from app.core.db import get_db_connection
+    try:
+        with get_db_connection() as conn:
+            _asegurar_tablas_indice(conn)
+            cursor = conn.cursor()
+            cadena = []  # carpetas intermedias no indexadas: (drive_id, nombre, parent_id)
+            actual = parent_id
+            equipos: List[int] = []
+            for _ in range(_PROFUNDIDAD_INDICE):
+                equipos = _equipos_con_carpeta(cursor, actual)
+                if equipos:
+                    break
+                cursor.execute("SELECT nombre, parent_id FROM drive_folders_cache WHERE drive_id = ?", (actual,))
+                fila = cursor.fetchone()
+                if not fila or not fila[1]:
+                    break
+                cadena.append((actual, fila[0], fila[1]))
+                actual = fila[1]
+            if not equipos:
+                return
+            for eq_id in equipos:
+                for c_id, c_nombre, c_padre in cadena:
+                    cursor.execute("""
+                        INSERT INTO drive_arbol_equipo (equipo_id, parent_id, drive_id, nombre, mime_type, file_size, es_carpeta)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """, (eq_id, c_padre, c_id, c_nombre, _MIME_CARPETA, 0, True))
+                cursor.execute("""
+                    INSERT INTO drive_arbol_equipo (equipo_id, parent_id, drive_id, nombre, mime_type, file_size, es_carpeta)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, (eq_id, parent_id, drive_id, nombre, mime_type or "", int(file_size or 0), False))
+            conn.commit()
+    except Exception as e:
+        logger.error(f"Error registrando archivo {drive_id} en el índice de Drive: {e}")
+
+
+def indexar_todos_los_equipos(task_id: str = None, progress_store: dict = None) -> int:
+    """Re-indexa el árbol de Drive de todos los equipos con carpeta vinculada (sincronización general)."""
+    from app.core.db import get_db_connection
+    indexados = 0
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, drive_folder_id FROM equipos WHERE drive_folder_id IS NOT NULL AND drive_folder_id != ''")
+        equipos = [(r[0], r[1]) for r in cursor.fetchall()]
+        total = len(equipos) or 1
+        from app.services.drive_vinculos_service import es_carpeta_vacia, registrar_error_vinculo, limpiar_error_vinculo
+        drive_disponible = get_drive_instance() is not None
+        for idx, (eq_id, folder_id) in enumerate(equipos):
+            if es_carpeta_vacia(folder_id):
+                continue  # marcadores como '**?**': el equipo no tiene carpeta asignada
+            if indexar_arbol_equipo(conn, eq_id, folder_id) is not None:
+                indexados += 1
+                limpiar_error_vinculo(conn, eq_id)
+            elif drive_disponible:
+                # Queda visible en Configuración → Carpetas Drive como vínculo inválido
+                registrar_error_vinculo(conn, eq_id, folder_id, "Drive no pudo listar la carpeta (inexistente o sin acceso).")
+            if task_id and progress_store is not None and idx % 5 == 0:
+                progress_store[task_id] = {
+                    "status": "processing",
+                    "progress": min(99, int(96 + (idx / total) * 3)),
+                    "mensaje": f"Indexando archivos de equipos ({idx}/{len(equipos)})..."
+                }
+    return indexados
+
+
+def obtener_evidencia_equipo(equipo_id: int, campania_activa: str = "PGP 2026", refrescar: bool = False) -> dict:
+    """
+    Devuelve la evidencia del equipo leyendo el índice en base de datos. Solo consulta Drive
+    si el equipo todavía no está indexado o si se pide `refrescar`.
+    """
+    from app.core.db import get_db_connection
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT drive_folder_id FROM equipos WHERE id = ?", (equipo_id,))
+        fila = cursor.fetchone()
+        folder_id = fila[0] if fila else None
+        arbol = None
+        desde_indice = False
+        if folder_id:
+            _asegurar_tablas_indice(conn)
+            if not refrescar:
+                arbol = _cargar_arbol_db(conn, equipo_id, folder_id)
+                desde_indice = arbol is not None
+            if arbol is None:
+                logger.info(f"Indexando árbol de Drive del equipo {equipo_id} (carpeta {folder_id})")
+                arbol = indexar_arbol_equipo(conn, equipo_id, folder_id)
+
+    resultado = _obtener_evidencia_equipo_drive(equipo_id, campania_activa=campania_activa, arbol=arbol, desde_indice=desde_indice)
+    if isinstance(resultado, dict) and "error" not in resultado:
+        resultado["origen"] = "indice" if desde_indice else ("drive" if arbol is not None else "drive_en_vivo")
+    return resultado
+
+
+def _calcular_o_recuperar_path(folder_id: str, cursor) -> str:
+    """Obtiene el path_completo desde caché o lo calcula dinámicamente navegando ancestros."""
+    try:
+        cursor.execute("SELECT path_completo, nombre, parent_id FROM drive_folders_cache WHERE drive_id = ?", (folder_id,))
+        row = cursor.fetchone()
+        if row and row['path_completo']:
+            return row['path_completo']
+        
+        chain = []
+        curr = folder_id
+        visited = set()
+        while curr and curr not in visited:
+            visited.add(curr)
+            cursor.execute("SELECT drive_id, nombre, parent_id FROM drive_folders_cache WHERE drive_id = ?", (curr,))
+            r = cursor.fetchone()
+            if r:
+                chain.append((r['nombre'] or '').strip())
+                curr = r['parent_id']
+            else:
+                break
+        chain.reverse()
+        path = " / ".join(chain)
+        if path:
+            try:
+                cursor.execute("UPDATE drive_folders_cache SET path_completo = ? WHERE drive_id = ?", (path, folder_id))
+            except Exception:
+                pass
+        return path or "Ubicación Planta"
+    except Exception as e:
+        logger.warning(f"Error calculando path para {folder_id}: {e}")
+        return ""
+
+
+def _recorrer_archivos_recursivo(folder_id: str, current_path: str, nivel: int = 1, max_nivel: int = 3, sub_ubicacion: str = "", arbol: Optional[Dict[str, Dict[str, list]]] = None) -> list:
+    """
+    Recorre recursivamente una carpeta en Drive para encontrar todos los archivos,
+    respetando sub-carpetas (ej: Succión 431-433, Impulsión 431-433, Tramo ACR, etc.).
+    Cada archivo se etiqueta con su sub_ubicacion, sub_folder_id y path_completo.
+    """
+    archivos_resultado = []
+    
+    # 1. Listar archivos directos
+    archivos_directos = _hijos_archivos(folder_id, arbol)
+    for f in archivos_directos:
+        archivos_resultado.append({
+            "id": f["id"],
+            "name": f["title"],
+            "size": f["fileSize"],
+            "thumbnail": f.get("thumbnailLink", ""),
+            "mimeType": f.get("mimeType", ""),
+            "webViewLink": f.get("webViewLink", ""),
+            "sub_ubicacion": sub_ubicacion or current_path.split(" / ")[-1],
+            "sub_folder_id": folder_id,
+            "path_completo": current_path
+        })
+        
+    # 2. Si nivel < max_nivel, explorar subcarpetas
+    if nivel < max_nivel:
+        try:
+            subcarpetas = _hijos_carpetas(folder_id, arbol)
+            for sc in subcarpetas:
+                sc_id = sc["id"]
+                sc_title = sc["title"]
+                sc_path = f"{current_path} / {sc_title}" if current_path else sc_title
+                sc_sub = sub_ubicacion if sub_ubicacion else sc_title
+                archivos_hijos = _recorrer_archivos_recursivo(
+                    sc_id, sc_path, nivel=nivel + 1, max_nivel=max_nivel, sub_ubicacion=sc_sub, arbol=arbol
+                )
+                archivos_resultado.extend(archivos_hijos)
+        except Exception as e:
+            logger.warning(f"Error recorriendo subcarpeta {folder_id}: {e}")
+            
+    return archivos_resultado
+
+
+def _obtener_evidencia_equipo_drive(equipo_id: int, campania_activa: str = "PGP 2026", arbol: Optional[Dict[str, Dict[str, list]]] = None, desde_indice: bool = False) -> dict:
+    """
+    Obtiene y auto-clasifica en tiempo real toda la evidencia fotográfica, planos técnicos e histórico
+    asociado a un equipo específico desde Google Drive, mapeando todos los niveles jerárquicos
+    (Área -> Equipo -> Campaña -> Sub-tramo / Sub-componente) y concatenando cada lugar a su ubicación.
+    Auto-actualiza la caché de base de datos con cualquier archivo o carpeta nueva creada en Drive.
+    """
+    from app.core.db import get_db_connection
+    
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, codigo, nombre, drive_folder_id, ubicacion_id FROM equipos WHERE id = ?", (equipo_id,))
+        eq_row = cursor.fetchone()
+        if not eq_row:
+            return {"error": "Equipo no encontrado"}
+            
+        eq = dict(eq_row)
+        folder_id = eq.get("drive_folder_id")
+        if not folder_id:
+            return {"error": "El equipo no tiene carpeta de Drive vinculada", "equipo": eq}
+
+        logger.info(f"Obteniendo evidencia multi-nivel para equipo {eq.get('codigo')} - {eq.get('nombre')} (Drive: {folder_id})")
+
+        # 0. Obtener o calcular el path_completo base del equipo
+        eq_path = _calcular_o_recuperar_path(folder_id, cursor)
+        eq["path_completo"] = eq_path
+
+        # 1. Subcarpetas directas (del índice en BD; en vivo solo si no hay árbol, ej. modo mock)
+        subcarpetas_drive = _hijos_carpetas(folder_id, arbol)
+        
+        # 2. Auto-Upsert en BD de las subcarpetas de primer nivel (solo al leer de Drive)
+        for sc in ([] if desde_indice else subcarpetas_drive):
+            try:
+                sc_path = f"{eq_path} / {sc['title']}" if eq_path else sc['title']
+                cursor.execute("""
+                    INSERT INTO drive_folders_cache (drive_id, nombre, parent_id, path_completo, updated_at)
+                    VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+                    ON CONFLICT (drive_id) DO UPDATE SET
+                        nombre = EXCLUDED.nombre,
+                        path_completo = EXCLUDED.path_completo,
+                        updated_at = CURRENT_TIMESTAMP
+                """, (sc["id"], sc["title"], folder_id, sc_path))
+            except Exception as up_err:
+                logger.warning(f"Error en auto-upsert de subcarpeta {sc['id']}: {up_err}")
+        conn.commit()
+
+        # 3. Clasificación de carpetas por campaña y función
+        id_campania_activa = None
+        nombre_campania_activa = None
+        carpetas_doc = []
+        carpetas_hist = []
+        carpetas_detectadas = []
+
+        campania_norm = campania_activa.lower().replace(" ", "").replace("-", "")
+
+        for sc in subcarpetas_drive:
+            nombre = sc["title"]
+            s_id = sc["id"]
+            nombre_norm = nombre.lower().replace(" ", "").replace("-", "")
+            
+            tipo = "otro"
+            if campania_norm in nombre_norm:
+                tipo = "campania_activa"
+                id_campania_activa = s_id
+                nombre_campania_activa = nombre
+            elif any(k in nombre_norm for k in ["doc", "plano", "tecnic", "codific"]):
+                tipo = "documentacion"
+                carpetas_doc.append({"id": s_id, "nombre": nombre})
+            elif any(k in nombre_norm for k in ["2024", "2023", "2022", "2025", "hist"]):
+                tipo = "historico"
+                carpetas_hist.append({"id": s_id, "nombre": nombre})
+
+            carpetas_detectadas.append({"id": s_id, "nombre": nombre, "tipo": tipo})
+
+        # 4. Explorar campaña activa a TODOS LOS NIVELES
+        fotos_campania = []
+        secciones_campania = []
+        seccion_recomendada = None
+        seccion_recomendada_id = None
+
+        if id_campania_activa:
+            camp_path = f"{eq_path} / {nombre_campania_activa}" if eq_path else nombre_campania_activa
+            subcarpetas_activa = _hijos_carpetas(id_campania_activa, arbol)
+            
+            # Upsert de sub-carpetas de campaña (solo al leer de Drive)
+            for sc in ([] if desde_indice else subcarpetas_activa):
+                try:
+                    sc_path = f"{camp_path} / {sc['title']}"
+                    cursor.execute("""
+                        INSERT INTO drive_folders_cache (drive_id, nombre, parent_id, path_completo, updated_at)
+                        VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+                        ON CONFLICT (drive_id) DO UPDATE SET
+                            nombre = EXCLUDED.nombre,
+                            path_completo = EXCLUDED.path_completo,
+                            updated_at = CURRENT_TIMESTAMP
+                    """, (sc["id"], sc["title"], id_campania_activa, sc_path))
+                except Exception:
+                    pass
+            conn.commit()
+
+            if subcarpetas_activa:
+                # Caso multi-nivel: La campaña contiene sub-secciones (ej: Succión 431-433, Impulsión 431-433, Tramo ACR)
+                for sc in subcarpetas_activa:
+                    sc_id = sc["id"]
+                    sc_title = sc["title"]
+                    sc_path = f"{camp_path} / {sc_title}"
+                    
+                    archivos_sub = _recorrer_archivos_recursivo(sc_id, sc_path, nivel=1, max_nivel=3, sub_ubicacion=sc_title, arbol=arbol)
+                    fotos_sub = [f for f in archivos_sub if f["mimeType"].startswith("image/")]
+                    
+                    for f in fotos_sub:
+                        f["tipo"] = "foto_campania"
+                    fotos_campania.extend(fotos_sub)
+                    
+                    secciones_campania.append({
+                        "id": sc_id,
+                        "nombre": sc_title,
+                        "path_completo": sc_path,
+                        "count": len(fotos_sub)
+                    })
+                
+                # Archivos sueltos en la raíz de la campaña activa si hubiesen
+                archivos_raiz_camp = _hijos_archivos(id_campania_activa, arbol)
+                fotos_raiz_camp = [
+                    {
+                        "id": f["id"],
+                        "name": f["title"],
+                        "size": f["fileSize"],
+                        "thumbnail": f.get("thumbnailLink", ""),
+                        "mimeType": f.get("mimeType", ""),
+                        "sub_ubicacion": "General",
+                        "sub_folder_id": id_campania_activa,
+                        "path_completo": camp_path,
+                        "tipo": "foto_campania"
+                    }
+                    for f in archivos_raiz_camp if f.get("mimeType", "").startswith("image/")
+                ]
+                if fotos_raiz_camp:
+                    fotos_campania.extend(fotos_raiz_camp)
+                    secciones_campania.append({
+                        "id": id_campania_activa,
+                        "nombre": "General",
+                        "path_completo": camp_path,
+                        "count": len(fotos_raiz_camp)
+                    })
+            else:
+                # Caso plano: Las fotos están directamente dentro de PGP 2026
+                archivos_activa = _hijos_archivos(id_campania_activa, arbol)
+                for f in archivos_activa:
+                    if f.get("mimeType", "").startswith("image/"):
+                        fotos_campania.append({
+                            "id": f["id"],
+                            "name": f["title"],
+                            "size": f["fileSize"],
+                            "thumbnail": f.get("thumbnailLink", ""),
+                            "mimeType": f["mimeType"],
+                            "sub_ubicacion": "General",
+                            "sub_folder_id": id_campania_activa,
+                            "path_completo": camp_path,
+                            "tipo": "foto_campania"
+                        })
+
+            # Heurística de recomendación de sub-sección según el equipo con ponderación inteligente por fotos
+            if secciones_campania:
+                eq_nombre_norm = eq.get("nombre", "").lower().replace("ó", "o").replace("í", "i").replace("á", "a").replace("é", "e").replace("ú", "u")
+                eq_code = str(eq.get("codigo") or "").strip().lower()
+                
+                # Palabras clave del equipo
+                palabras_eq = [p for p in re.findall(r'[a-z0-9]+', eq_nombre_norm) if len(p) >= 3]
+                
+                scored_sections = []
+                for sec in secciones_campania:
+                    sec_norm = sec["nombre"].lower().replace("ó", "o").replace("í", "i").replace("á", "a").replace("é", "e").replace("ú", "u")
+                    palabras_sec = [p for p in re.findall(r'[a-z0-9]+', sec_norm) if len(p) >= 3]
+                    
+                    score = 0
+                    
+                    # 1. Coincidencia exacta de nombre o token clave (ej: "succion" o "impulsion")
+                    if sec_norm == eq_nombre_norm:
+                        score += 100
+                    elif "succion" in eq_nombre_norm and sec_norm == "succion":
+                        score += 90
+                    elif "impulsion" in eq_nombre_norm and sec_norm == "impulsion":
+                        score += 90
+                    elif "succion" in eq_nombre_norm and "succion" in sec_norm:
+                        score += 40
+                        # Penalizar si es un accesorio secundario como 'carretel' cuando el equipo no lo menciona
+                        if "carretel" in sec_norm and "carretel" not in eq_nombre_norm:
+                            score -= 30
+                    elif "impulsion" in eq_nombre_norm and "impulsion" in sec_norm:
+                        score += 40
+                        if "carretel" in sec_norm and "carretel" not in eq_nombre_norm:
+                            score -= 30
+                    elif "ventilador" in eq_nombre_norm and "ventilador" in sec_norm:
+                        score += 50
+                    elif eq_code and eq_code in sec_norm:
+                        score += 60
+                    
+                    # Coincidencia de palabras clave generales
+                    interseccion = set(palabras_eq).intersection(set(palabras_sec))
+                    score += len(interseccion) * 10
+                    
+                    # 2. Ponderación por presencia de fotos: NUNCA recomendar una carpeta vacía sobre una con fotos
+                    count_fotos = sec.get("count", 0)
+                    if count_fotos > 0:
+                        score += 50 + min(count_fotos, 50)  # Bonificación por tener fotos reales
+                    else:
+                        score -= 60  # Penalización fuerte si tiene 0 fotos
+                        
+                    scored_sections.append((score, sec))
+                
+                # Ordenar por score descendente
+                scored_sections.sort(key=lambda x: x[0], reverse=True)
+                
+                # Solo aceptar si el mejor score es positivo y tiene fotos (o si todas tienen 0 fotos)
+                if scored_sections and scored_sections[0][0] > 0:
+                    mejor_sec = scored_sections[0][1]
+                    seccion_recomendada = mejor_sec["nombre"]
+                    seccion_recomendada_id = mejor_sec["id"]
+                else:
+                    seccion_recomendada = None
+                    seccion_recomendada_id = id_campania_activa
+
+        # 5. Archivos sueltos en la raíz del equipo (fotos de emergencia o planos)
+        archivos_raiz = _hijos_archivos(folder_id, arbol)
+        documentacion_tecnica = []
+
+        for f in archivos_raiz:
+            mime = f.get("mimeType", "")
+            if mime.startswith("image/"):
+                fotos_campania.append({
+                    "id": f["id"],
+                    "name": f["title"],
+                    "size": f["fileSize"],
+                    "thumbnail": f.get("thumbnailLink", ""),
+                    "mimeType": mime,
+                    "sub_ubicacion": "Raíz Equipo",
+                    "sub_folder_id": folder_id,
+                    "path_completo": eq_path,
+                    "tipo": "foto_raiz_campania"
+                })
+            elif mime == "application/pdf" or any(f["title"].lower().endswith(ext) for ext in [".pdf", ".dwg", ".dxf"]):
+                documentacion_tecnica.append({
+                    "id": f["id"],
+                    "name": f["title"],
+                    "size": f["fileSize"],
+                    "thumbnail": f.get("thumbnailLink", ""),
+                    "mimeType": mime,
+                    "webViewLink": f.get("webViewLink", ""),
+                    "es_plano": True,
+                    "sub_ubicacion": "Raíz Equipo",
+                    "path_completo": eq_path,
+                    "tipo": "documento_tecnico"
+                })
+
+        # 6. Documentación técnica y planos (recorriendo todos los subniveles técnicos)
+        for doc in carpetas_doc:
+            doc_id = doc["id"]
+            doc_name = doc["nombre"]
+            doc_path = f"{eq_path} / {doc_name}" if eq_path else doc_name
+            archivos_doc = _recorrer_archivos_recursivo(doc_id, doc_path, nivel=1, max_nivel=3, arbol=arbol)
+            for f in archivos_doc:
+                documentacion_tecnica.append({
+                    "id": f["id"],
+                    "name": f["name"],
+                    "size": f["size"],
+                    "thumbnail": f.get("thumbnail", ""),
+                    "mimeType": f.get("mimeType", ""),
+                    "webViewLink": f.get("webViewLink", ""),
+                    "sub_ubicacion": f.get("sub_ubicacion", doc_name),
+                    "path_completo": f.get("path_completo", doc_path),
+                    "es_plano": any(k in f["name"].lower() for k in ["iso", "plano", "dwg", "esquema", "red", "spool", "pro-", "dxf"]),
+                    "tipo": "documento_tecnico"
+                })
+
+        # 7. Fotos históricas (recorriendo todos los subniveles por año)
+        fotos_historico = {}
+        for h in carpetas_hist:
+            h_id = h["id"]
+            h_name = h["nombre"]
+            h_path = f"{eq_path} / {h_name}" if eq_path else h_name
+            archivos_h = _recorrer_archivos_recursivo(h_id, h_path, nivel=1, max_nivel=3, arbol=arbol)
+            fotos_h = [
+                {
+                    "id": f["id"],
+                    "name": f["name"],
+                    "size": f["size"],
+                    "thumbnail": f.get("thumbnail", ""),
+                    "mimeType": f.get("mimeType", ""),
+                    "sub_ubicacion": f.get("sub_ubicacion", h_name),
+                    "path_completo": f.get("path_completo", h_path),
+                    "anio": h_name
+                }
+                for f in archivos_h if f.get("mimeType", "").startswith("image/")
+            ]
+            if fotos_h:
+                fotos_historico[h_name] = fotos_h
+
+        return {
+            "equipo": eq,
+            "path_completo": eq_path,
+            "campania_activa": campania_activa,
+            "secciones_campania": secciones_campania,
+            "seccion_recomendada": seccion_recomendada,
+            "seccion_recomendada_id": seccion_recomendada_id,
+            "resumen": {
+                "total_fotos_campania": len(fotos_campania),
+                "total_documentacion": len(documentacion_tecnica),
+                "total_historicos": sum(len(v) for v in fotos_historico.values()),
+                "total_secciones": len(secciones_campania)
+            },
+            "carpetas_detectadas": carpetas_detectadas,
+            "fotos_campania": fotos_campania,
+            "documentacion_tecnica": documentacion_tecnica,
+            "fotos_historico": fotos_historico
+        }
+
 
