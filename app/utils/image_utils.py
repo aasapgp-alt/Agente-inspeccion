@@ -1,11 +1,17 @@
 # app/utils/image_utils.py
 
 import io
+import os
 import logging
+import threading
 from typing import Optional, Tuple, Dict, Any
 from PIL import Image, ImageOps
 
 logger = logging.getLogger(__name__)
+
+# Decodificar fotos de 12+ MP consume mucha memoria y CPU: se limita cuántas se procesan
+# a la vez para que el backend (512 MB) no se quede sin memoria.
+_semaforo_procesado = threading.BoundedSemaphore(max(1, int(os.getenv("IMAGENES_PROCESANDO_SIMULTANEAS", "2"))))
 
 def optimizar_imagen_bytes(
     imagen_bytes: bytes, 
@@ -23,7 +29,15 @@ def optimizar_imagen_bytes(
         return imagen_bytes
 
     try:
-        with Image.open(io.BytesIO(imagen_bytes)) as img:
+        with _semaforo_procesado, Image.open(io.BytesIO(imagen_bytes)) as img:
+            # 0. En JPEG, decodificar directo a una escala menor (1/2, 1/4 o 1/8): usa
+            #    mucha menos memoria y CPU que abrir la foto completa y achicarla después.
+            if max_dimension and img.format == "JPEG":
+                try:
+                    img.draft("RGB", (max_dimension, max_dimension))
+                except Exception as draft_err:
+                    logger.debug(f"No se pudo usar draft en JPEG: {draft_err}")
+
             # 1. Corregir orientación basada en metadatos EXIF
             try:
                 img = ImageOps.exif_transpose(img)

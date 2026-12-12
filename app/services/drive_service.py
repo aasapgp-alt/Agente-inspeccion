@@ -319,6 +319,27 @@ _semaforo_descargas = threading.BoundedSemaphore(max(1, int(os.getenv("DRIVE_DES
 _candados_archivo: Dict[str, threading.Lock] = {}
 _candados_lock = threading.Lock()
 _REINTENTOS_DESCARGA = 3
+# Tamaños que piden el visor (1280) y las grillas (400): al bajar un original se generan ambos
+_TAMANIOS_ESTANDAR = ((1280, 80), (400, 70))
+
+
+def _limpiar_temporales_viejos(antiguedad_segundos: int = 600) -> None:
+    """Borra .tmp/.part que quedaron de descargas cortadas (reinicios, falta de memoria)."""
+    try:
+        limite = time.time() - antiguedad_segundos
+        for nombre in os.listdir(IMAGE_CACHE_DIR):
+            if nombre.endswith((".tmp", ".part")):
+                ruta = os.path.join(IMAGE_CACHE_DIR, nombre)
+                try:
+                    if os.path.getmtime(ruta) < limite:
+                        os.remove(ruta)
+                except Exception:
+                    pass
+    except Exception as e:
+        logger.warning(f"No se pudieron limpiar temporales de la caché de imágenes: {e}")
+
+
+_limpiar_temporales_viejos()
 
 
 def _obtener_http_hilo(drive) -> Any:
@@ -501,11 +522,13 @@ def descargar_imagen(
                     break
 
         raw_bytes = None
+        es_original_drive = False
         if not original and max_dim:
             # Primero la versión reducida que genera Drive; el original solo si no hay miniatura
             raw_bytes = _descargar_miniatura_drive(file_id, max_dim)
         if not raw_bytes:
             raw_bytes = _descargar_bytes_drive(file_id)
+            es_original_drive = bool(raw_bytes)
         if not raw_bytes:
             if get_drive_instance() is None:
                 logger.warning(f"No hay conexión a Drive para descargar {file_id}.")
@@ -526,6 +549,22 @@ def descargar_imagen(
 
         # Guardar en disco para servir en < 15ms en subsiguientes peticiones
         _escribir_cache(cache_path, processed_bytes)
+
+        # Si hubo que bajar el original completo, dejar listos también los otros tamaños
+        # estándar para no volver a descargarlo cuando se abra el visor o la grilla.
+        if es_original_drive and not original:
+            for dim, cal in _TAMANIOS_ESTANDAR:
+                if (dim, cal) == (max_dim, calidad):
+                    continue
+                ruta_extra = os.path.join(IMAGE_CACHE_DIR, f"{file_id}_{dim}_{cal}.jpg")
+                if not os.path.exists(ruta_extra):
+                    try:
+                        from app.utils.image_utils import optimizar_imagen_bytes
+                        extra = optimizar_imagen_bytes(raw_bytes, max_dimension=dim, calidad=cal)
+                        if extra:
+                            _escribir_cache(ruta_extra, extra)
+                    except Exception as extra_err:
+                        logger.warning(f"No se pudo generar {dim}px de {file_id}: {extra_err}")
         return processed_bytes
 
 def subir_archivo(ruta_local: str, nombre: str, carpeta_id: str) -> dict:
